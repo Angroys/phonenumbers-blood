@@ -1,0 +1,457 @@
+/// The metadata file: tables of little-endian words that every call reads in place. Python describes the metadata to
+/// `build`, which lays it out here with all patterns compiled. An offset of 0 means "none".
+namespace pnb
+
+const MAGIC: u32 = 0x31424E50
+
+// The header, in words.
+const H_SIZE: u64 = 1
+const H_NAME_COUNT: u64 = 2
+const H_NAMES: u64 = 3
+const H_CODE_COUNT: u64 = 4
+const H_CODES: u64 = 5
+/// Calling codes 0..999, straight to their entries.
+const H_DIRECT: u64 = 6
+const H_NONGEO_COUNT: u64 = 7
+const H_NONGEO: u64 = 8
+const H_ALT_COUNT: u64 = 9
+const H_ALT: u64 = 10
+/// The metadata of a region that has none, for the as-you-type formatter.
+const H_EMPTY: u64 = 11
+const H_FIXED: u64 = 12
+const HEADER: u64 = 32
+
+// Our own patterns, from H_FIXED on.
+const P_VIABLE: u64 = 0
+const P_EXTENSION: u64 = 1
+const P_CANDIDATE: u64 = 2
+const P_BRACKETS: u64 = 3
+const P_PAGES: u64 = 4
+const P_DATE: u64 = 5
+const P_TIME: u64 = 6
+const P_TIME_REST: u64 = 7
+/// Six of them.
+const P_INNER: u64 = 8
+const P_ALL: u64 = 14
+const P_COUNT: u64 = 15
+
+// A region name: its text, metadata, short number metadata, flags.
+const NAME_SIZE: u64 = 16
+const NAME_SUPPORTED: u32 = 1
+const NAME_NANPA: u32 = 2
+const NAME_EXACT_EMERGENCY: u32 = 4
+const NAME_WORLD: u32 = 8
+
+// A calling code: the code, the number of regions, the metadata of the first, whether that is "001", the regions.
+const C_CODE: u64 = 0
+const C_COUNT: u64 = 1
+const C_META: u64 = 2
+const C_WORLD: u64 = 3
+const C_REGIONS: u64 = 4
+
+// The metadata of a region, in words.
+const M_CODE: u64 = 0
+const M_FLAGS: u64 = 1
+const M_ID: u64 = 2
+const M_INTL_PREFIX: u64 = 3
+const M_PREFERRED_INTL: u64 = 4
+const M_NATIONAL_PREFIX: u64 = 5
+const M_EXTENSION: u64 = 6
+const M_PARSE_PREFIX: u64 = 7
+const M_TRANSFORM: u64 = 8
+const M_LEADING: u64 = 9
+const M_INTL_PROG: u64 = 10
+const M_PARSE_PROG: u64 = 11
+const M_LEADING_PROG: u64 = 12
+/// `\+` or the international prefix.
+const M_IDD_PROG: u64 = 13
+const M_FORMATS: u64 = 14
+const M_INTL_FORMATS: u64 = 15
+const M_DESCS: u64 = 16
+const M_SIZE: u64 = 33
+const MF_SAME: u32 = 8
+/// The international prefix is a single one, not a pattern.
+const MF_SINGLE: u32 = 16
+const MF_PORTABLE: u32 = 4
+
+const D_GENERAL: u64 = 0
+const D_FIXED: u64 = 1
+const D_MOBILE: u64 = 2
+const D_TOLL_FREE: u64 = 3
+const D_PREMIUM: u64 = 4
+const D_SHARED: u64 = 5
+const D_PERSONAL: u64 = 6
+const D_VOIP: u64 = 7
+const D_PAGER: u64 = 8
+const D_UAN: u64 = 9
+const D_EMERGENCY: u64 = 10
+const D_VOICEMAIL: u64 = 11
+const D_SHORT: u64 = 12
+const D_STANDARD: u64 = 13
+const D_CARRIER: u64 = 14
+const D_SMS: u64 = 15
+const D_NO_INTL: u64 = 16
+const DESCS: u64 = 17
+
+// A number description: pattern, its program, example, how many lengths, how many local lengths, the lengths.
+const N_PATTERN: u64 = 0
+const N_PROG: u64 = 1
+const N_EXAMPLE: u64 = 2
+const N_LENGTHS: u64 = 3
+const N_LOCALS: u64 = 4
+const N_FIRST: u64 = 5
+
+// A number format, in words; the leading digit patterns follow as text and program.
+const F_PATTERN: u64 = 0
+const F_PROG: u64 = 1
+const F_FORMAT: u64 = 2
+const F_RULE: u64 = 3
+/// 0 none, 1 false, 2 true.
+const F_OPTIONAL: u64 = 4
+const F_CARRIER_RULE: u64 = 5
+const F_FLAGS: u64 = 6
+const F_LEADING: u64 = 7
+const F_SIZE: u64 = 8
+const FF_ELIGIBLE: u32 = 1
+const FF_FIRST_ONLY: u32 = 2
+const FF_SPACED: u32 = 4
+
+@inline
+priv fn at(d: [u8], base: u64, index: u64) -> u64 { word(d, base + index * 4).to_u64() }
+
+/// The text at an offset; empty for none.
+priv fn text(d: [u8], off: u64) -> [u8] {
+    if off == 0 { return d[0..0] }
+    d[off + 4..off + 4 + word(d, off).to_u64()]
+}
+
+priv fn name_at(d: [u8], r: u64) -> u64 { at(d, 0, H_NAMES) + r * NAME_SIZE }
+
+// ---- Building --------------------------------------------------------------------------------------------
+
+struct BadSource {}
+
+struct Builder {
+    at: u64
+    out: std.bytes.Bytes
+    /// Texts and programs already written.
+    texts: Map<Vec<u8>, u32>
+    progs: Map<Vec<u8>, u32>
+}
+
+priv fn take(t: [u8], mut b: Builder) -> u32 fails { BadSource } {
+    if b.at + 4 > t.len() { fail BadSource {} }
+    b.at += 4
+    word(t, b.at - 4)
+}
+
+/// A text of the source: whether it is there, and its span.
+priv fn take_text(t: [u8], mut b: Builder) -> Group fails { BadSource } {
+    let n = take(t, mut b)?
+    if n == MAX { return Group { on: false, a: 0, b: 0 } }
+    let a = b.at
+    if a + n.to_u64() > t.len() { fail BadSource {} }
+    b.at += n.to_u64()
+    Group { on: true, a, b: b.at }
+}
+
+priv fn owned(t: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(t.len())
+    for c in t { v.push(c) }
+    v
+}
+
+priv fn align(mut o: std.bytes.Bytes) { while o.len() % 4 != 0 { o.push_byte(0) } }
+
+priv fn put_text(mut b: Builder, t: [u8]) -> u32 {
+    let key = owned(t)
+    let known = b.texts.lookup(key)
+    if known is .Some(x) { return x }
+    let off = b.out.len().to_u32()
+    b.out.push_u32_le(t.len().to_u32())
+    b.out.push_bytes(t)
+    align(mut b.out)
+    b.texts.insert(move key, off)
+    off
+}
+priv fn copy_text(t: [u8], g: Group, mut b: Builder) -> u32 { if g.on { put_text(mut b, t[g.a..g.b]) } else { 0 } }
+
+priv fn put_prog(mut b: Builder, t: [u8]) -> u32 {
+    let key = owned(t)
+    let known = b.progs.lookup(key)
+    if known is .Some(x) { return x }
+    let off = compile(t, false, mut b.out)
+    b.progs.insert(move key, off)
+    off
+}
+priv fn copy_prog(t: [u8], g: Group, mut b: Builder) -> u32 { if g.on { put_prog(mut b, t[g.a..g.b]) } else { 0 } }
+
+priv fn put_words(mut b: Builder, words: Vec<u32>) -> u32 {
+    let off = b.out.len().to_u32()
+    for w in words { b.out.push_u32_le(w) }
+    off
+}
+
+/// `[punctuation]*\1[punctuation]*(\\d[punctuation]*)*`: a format that only moves digits around.
+priv fn eligible(f: [u8]) -> bool {
+    let p: u64 = 0
+    let groups: u64 = 0
+    while p < f.len() {
+        let ch = char_at(f, p)
+        if ch.c == '\\' {
+            p += 1
+            if p >= f.len() { return false }
+            let g = char_at(f, p)
+            if groups == 0 && g.c != '1' { return false }
+            if !is_decimal(g.c) { return false }
+            groups += 1
+            p += g.n
+        } else if is_punct(ch.c) { p += ch.n } else { return false }
+    }
+    groups > 0
+}
+
+priv fn first_group_only(rule: [u8]) -> bool {
+    let a: u64 = if rule.len() > 0 && rule[0] == '(' { 1 } else { 0 }
+    let b: u64 = if rule.len() > a && rule[rule.len() - 1] == ')' { rule.len() - 1 } else { rule.len() }
+    b == a + 2 && rule[a] == '\\' && rule[a + 1] == '1'
+}
+
+/// `\d+` with one tilde inside at most: a prefix that can be dialled as it stands.
+priv fn single_prefix(t: [u8]) -> bool {
+    let p: u64 = 0
+    let tildes: u64 = 0
+    let run_: u64 = 0
+    while p < t.len() {
+        let ch = char_at(t, p)
+        if is_decimal(ch.c) { run_ += 1 } else if ch.c == '~' || ch.c == 0x2053 || ch.c == 0x223C || ch.c == 0xFF5E {
+            if run_ == 0 || tildes > 0 { return false }
+            tildes += 1
+            run_ = 0
+        } else { return false }
+        p += ch.n
+    }
+    run_ > 0
+}
+
+priv fn build_format(t: [u8], mut b: Builder) -> u32 fails { BadSource } {
+    let pattern = take_text(t, mut b)?
+    let format = take_text(t, mut b)?
+    let rule = take_text(t, mut b)?
+    let optional = take(t, mut b)?
+    let carrier = take_text(t, mut b)?
+    let n = take(t, mut b)?
+    let words: Vec<u32> = []
+    words.push(copy_text(t, pattern, mut b))
+    words.push(copy_prog(t, pattern, mut b))
+    words.push(copy_text(t, format, mut b))
+    words.push(copy_text(t, rule, mut b))
+    words.push(optional)
+    words.push(copy_text(t, carrier, mut b))
+    let flags: u32 = 0
+    if format.on && eligible(t[format.a..format.b]) { flags = flags | FF_ELIGIBLE }
+    if !rule.on || first_group_only(t[rule.a..rule.b]) { flags = flags | FF_FIRST_ONLY }
+    if rule.on { for c in t[rule.a..rule.b] { if c == ' ' || c == '-' { flags = flags | FF_SPACED } } }
+    words.push(flags)
+    words.push(n)
+    for i in 0..n {
+        let lead = take_text(t, mut b)?
+        words.push(copy_text(t, lead, mut b))
+        words.push(copy_prog(t, lead, mut b))
+    }
+    put_words(mut b, words)
+}
+
+/// A list of formats: the count, then where each one is.
+priv fn build_formats(t: [u8], mut b: Builder) -> u32 fails { BadSource } {
+    let n = take(t, mut b)?
+    let words: Vec<u32> = [n]
+    for i in 0..n { words.push(build_format(t, mut b)?) }
+    put_words(mut b, words)
+}
+
+priv fn build_desc(t: [u8], mut b: Builder) -> u32 fails { BadSource } {
+    if take(t, mut b)? == 0 { return 0 }
+    let pattern = take_text(t, mut b)?
+    let example = take_text(t, mut b)?
+    let words: Vec<u32> = []
+    words.push(copy_text(t, pattern, mut b))
+    // An empty pattern matches nothing.
+    words.push(if pattern.b > pattern.a { copy_prog(t, pattern, mut b) } else { 0 })
+    words.push(copy_text(t, example, mut b))
+    let n = take(t, mut b)?
+    let local = take(t, mut b)?
+    words.push(n)
+    words.push(local)
+    for i in 0..n { words.push(take(t, mut b)?) }
+    for i in 0..local { words.push(take(t, mut b)?) }
+    put_words(mut b, words)
+}
+
+priv fn build_region(t: [u8], mut b: Builder) -> u32 fails { BadSource } {
+    let words: Vec<u32> = []
+    words.push(take(t, mut b)?)
+    let flags = take(t, mut b)?
+    words.push(flags)
+    let intl = Group { on: false, a: 0, b: 0 }
+    let parsing = intl
+    let leading = intl
+    for i in 0..8 {
+        let g = take_text(t, mut b)?
+        if i == 1 { intl = g }
+        if i == 5 { parsing = g }
+        if i == 7 { leading = g }
+        words.push(copy_text(t, g, mut b))
+    }
+    if intl.on && single_prefix(t[intl.a..intl.b]) { words[M_FLAGS] = flags | MF_SINGLE }
+    words.push(copy_prog(t, intl, mut b))
+    words.push(if parsing.b > parsing.a { copy_prog(t, parsing, mut b) } else { 0 })
+    words.push(copy_prog(t, leading, mut b))
+    let idd = std.bytes.Bytes.new()
+    idd.push_str("\\+|")
+    if intl.on { idd.push_bytes(t[intl.a..intl.b]) }
+    words.push(put_prog(mut b, idd))
+    words.push(build_formats(t, mut b)?)
+    words.push(build_formats(t, mut b)?)
+    for i in 0..DESCS { words.push(build_desc(t, mut b)?) }
+    put_words(mut b, words)
+}
+
+const PUNCT: str = r"-x\u2010-\u2015\u2212\u30fc\uff0d-\uff0f \xa0\xad\u200b\u2060\u3000()\uff08\uff09\uff3b\uff3d.\[\]/~\u2053\u223c\uff5e"
+const LETTERS: str = r"A-Za-z\u0130\u0131\u017f\u212a"
+const EXTENSIONS: str = r";ext=(\d{1,20})|[ \xa0\t,]*(?:e?xt(?:ensi(?:o\u0301?|\xf3))?n?|\uff45?\uff58\uff54\uff4e?|\u0434\u043e\u0431|anexo)[:.\uff0e]?[ \xa0\t,-]*(\d{1,20})#?|[ \xa0\t,]*(?:[x\uff58#\uff03~\uff5e]|int|\uff49\uff4e\uff54)[:.\uff0e]?[ \xa0\t,-]*(\d{1,9})#?|[- ]+(\d{1,6})#"
+const DIALLED_EXTENSIONS: str = r"|[ \xa0\t]*(?:,{2}|;)[:.\uff0e]?[ \xa0\t,-]*(\d{1,15})#?|[ \xa0\t]*,+[:.\uff0e]?[ \xa0\t,-]*(\d{1,9})#?"
+
+/// The patterns that find and check numbers in text.
+priv fn fixed_pattern(i: u64) -> str {
+    let open = r"(\[\uff08\uff3b"
+    let close = r")\]\uff09\uff3d"
+    let both = "$open$close"
+    let digits = r"\d{1,20}"
+    let gap_ = "[$PUNCT]{0,4}"
+    if i == P_VIABLE { return "\\d{2}|[+\\uff0b]*(?:[$PUNCT*]*\\d){3,}[$PUNCT*$LETTERS\\d]*(?:$EXTENSIONS$DIALLED_EXTENSIONS)?" }
+    if i == P_EXTENSION { return "(?:$EXTENSIONS$DIALLED_EXTENSIONS)$$" }
+    if i == P_CANDIDATE { return "(?:[$open+\\uff0b]$gap_){0,2}$digits(?:$gap_$digits){0,20}(?:$EXTENSIONS)?" }
+    if i == P_BRACKETS { return "(?:[$open])?(?:[^$both]+[$close])?[^$both]+(?:[$open][^$both]+[$close]){0,3}[^$both]*" }
+    if i == P_PAGES { return r"\d{1,5}-+\d{1,5}\s{0,4}\(\d{1,4}" }
+    if i == P_DATE { return r"(?:(?:[0-3]?\d/[01]?\d)|(?:[01]?\d/[0-3]?\d))/(?:[12]\d)?\d{2}" }
+    if i == P_TIME { return r"[12]\d{3}[-/]?[01]\d[-/]?[0-3]\d +[0-2]\d$" }
+    if i == P_TIME_REST { return r":[0-5]\d" }
+    if i == P_INNER { return r"/+(.*)" }
+    if i == P_INNER + 1 { return r"(\([^(]*)" }
+    if i == P_INNER + 2 { return r"(?:\s-|-\s)\s*(.+)" }
+    if i == P_INNER + 3 { return r"[\u2012-\u2015\uff0d]\s*(.+)" }
+    if i == P_INNER + 4 { return r"\.+\s*([^.]+)" }
+    if i == P_INNER + 5 { return r"\s+(\S+)" }
+    r"(\d+)(.*)"
+}
+
+priv fn build_all(t: [u8], mut b: Builder) fails { BadSource } {
+    for i in 0..HEADER { b.out.push_u32_le(0) }
+    b.out.put_u32_le(0, MAGIC)
+    for i in 0..P_COUNT {
+        let p = compile(fixed_pattern(i), i <= P_CANDIDATE, mut b.out)
+        b.out.put_u32_le((H_FIXED + i) * 4, p)
+    }
+    if take(t, mut b)? != MAGIC { fail BadSource {} }
+    let names = take(t, mut b)?.to_u64()
+    let table: Vec<u32> = []
+    for i in 0..names {
+        let g = take_text(t, mut b)?
+        let flags = take(t, mut b)?
+        let s = t[g.a..g.b]
+        if same(s, b"001") { flags = flags | NAME_WORLD }
+        if same(s, b"BR") || same(s, b"CL") || same(s, b"NI") { flags = flags | NAME_EXACT_EMERGENCY }
+        table.push(copy_text(t, g, mut b))
+        table.push(0)
+        table.push(0)
+        table.push(flags)
+    }
+    let regions = take(t, mut b)?
+    for i in 0..regions {
+        let name = take(t, mut b)?.to_u64()
+        let kind = take(t, mut b)?.to_u64()
+        if name >= names || kind > 1 { fail BadSource {} }
+        table[name * 4 + 1 + kind] = build_region(t, mut b)?
+    }
+    b.out.put_u32_le(H_EMPTY * 4, build_region(t, mut b)?)
+    let world = take(t, mut b)?
+    let nongeo: Vec<u32> = []
+    for i in 0..world {
+        nongeo.push(take(t, mut b)?)
+        nongeo.push(build_region(t, mut b)?)
+    }
+    let codes = take(t, mut b)?
+    let entries: Vec<u32> = []
+    let direct: Vec<u32> = Vec.filled(1000, 0)
+    for i in 0..codes {
+        let code = take(t, mut b)?
+        let n = take(t, mut b)?
+        let words: Vec<u32> = [code, n, 0, 0]
+        for j in 0..n {
+            let r = take(t, mut b)?
+            if r.to_u64() >= names { fail BadSource {} }
+            words.push(r)
+        }
+        if n > 0 {
+            let first = words[C_REGIONS].to_u64()
+            if (table[first * 4 + 3] & NAME_WORLD) != 0 {
+                words[C_WORLD] = 1
+                for j in 0..nongeo.len() / 2 { if nongeo[j * 2] == code { words[C_META] = nongeo[j * 2 + 1] } }
+            } else { words[C_META] = table[first * 4 + 1] }
+        }
+        let off = put_words(mut b, words)
+        entries.push(off)
+        if code < 1000 { direct[code.to_u64()] = off }
+    }
+    let alts = take(t, mut b)?
+    let alt: Vec<u32> = []
+    for i in 0..alts {
+        alt.push(take(t, mut b)?)
+        alt.push(build_formats(t, mut b)?)
+    }
+    let set = [H_NAMES, H_CODES, H_DIRECT, H_NONGEO, H_ALT]
+    let at_: [u32; 5] = [put_words(mut b, table), put_words(mut b, entries), put_words(mut b, direct), put_words(mut b, nongeo), put_words(mut b, alt)]
+    for i in 0..5 { b.out.put_u32_le(set[i] * 4, at_[i]) }
+    b.out.put_u32_le(H_NAME_COUNT * 4, names.to_u32())
+    b.out.put_u32_le(H_CODE_COUNT * 4, codes)
+    b.out.put_u32_le(H_NONGEO_COUNT * 4, world)
+    b.out.put_u32_le(H_ALT_COUNT * 4, alts)
+    b.out.put_u32_le(H_SIZE * 4, b.out.len().to_u32())
+}
+
+/// Results of the calls: 0 is a trap, above 0 success, -1..-15 a failure, below that how much room `out` needs.
+const FAILED: i64 = 16
+priv fn hand_over(o: std.bytes.Bytes, m: Rx, mut out: [u8]) -> i64 {
+    if m.bad != 0 { return -(m.bad.to_i64()) }
+    if o.len() > out.len() { return -(FAILED + o.len().to_i64()) }
+    let v = o.view_of()
+    for i in 0..v.len() { out[i] = v[i] }
+    1 + v.len().to_i64()
+}
+
+/// Lays out a whole description of the metadata.
+@export("pnb_build")
+pub fn build(source: [u8], mut out: [u8]) -> i64 {
+    let b = Builder { at: 0, out: std.bytes.Bytes.with_capacity(source.len()), texts: Map.new(), progs: Map.new() }
+    let ok = try {
+        build_all(source, mut b)?
+        true
+    } catch { BadSource {} => false }
+    if !ok { return -9 }
+    hand_over(b.out, new_rx(), mut out)
+}
+
+/// Lays out a list of formats on its own; the list is at the offset in the first word.
+@export("pnb_build_formats")
+pub fn build_formats_only(source: [u8], mut out: [u8]) -> i64 {
+    let b = Builder { at: 0, out: std.bytes.Bytes.new(), texts: Map.new(), progs: Map.new() }
+    b.out.push_u32_le(0)
+    let ok = try {
+        let at_ = build_formats(source, mut b)?
+        b.out.put_u32_le(0, at_)
+        true
+    } catch { BadSource {} => false }
+    if !ok { return -9 }
+    hand_over(b.out, new_rx(), mut out)
+}

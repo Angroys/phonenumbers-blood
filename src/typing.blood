@@ -1,0 +1,419 @@
+/// Formatting a number while it is typed. The state travels as bytes, so nothing has to be freed.
+namespace pnb
+
+const T_ABLE: u32 = 1
+const T_SIGNS: u32 = 2
+const T_COMPLETE: u32 = 4
+const T_WANTS_CODE: u32 = 8
+const T_SPACE: u32 = 16
+
+/// Stands for a digit still to come in a template.
+const HOLE: u8 = 1
+
+struct Typer {
+    /// The region it was made for, and the metadata in use.
+    home: i64
+    meta: u64
+    /// Whether every key so far could be formatted.
+    able: bool
+    /// Whether something other than digits was typed.
+    signs: bool
+    complete: bool
+    wants_code: bool
+    space: bool
+    last: u64
+    remember: u64
+    original: u64
+    /// The pattern the template was made from; 0 for none.
+    pattern: u64
+    output: std.bytes.Bytes
+    typed: std.bytes.Bytes
+    plain: std.bytes.Bytes
+    template: std.bytes.Bytes
+    before: std.bytes.Bytes
+    dropped: std.bytes.Bytes
+    national: std.bytes.Bytes
+    formats: Vec<u32>
+}
+
+priv fn bytes_of(s: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 8)
+    o.push_bytes(s)
+    o
+}
+
+/// The metadata that formats numbers of a region: that of the main region of its calling code.
+priv fn typing_meta(d: [u8], r: i64) -> u64 {
+    let own = region_meta(d, r)
+    if own == 0 || !is_supported(d, r) { return at(d, 0, H_EMPTY) }
+    let main = region_meta(d, main_region(d, entry_of(d, at(d, own, M_CODE))))
+    if main == 0 { at(d, 0, H_EMPTY) } else { main }
+}
+
+priv fn new_typer(d: [u8], home: i64) -> Typer {
+    Typer {
+        home, meta: typing_meta(d, home), able: true, signs: false, complete: false, wants_code: false, space: false, last: 0, remember: 0, original: 0, pattern: 0
+        output: std.bytes.Bytes.new(), typed: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), template: std.bytes.Bytes.new(), before: std.bytes.Bytes.new(), dropped: std.bytes.Bytes.new(), national: std.bytes.Bytes.new(), formats: []
+    }
+}
+
+priv fn save(t: Typer, mut o: std.bytes.Bytes) {
+    let flags: u32 = 0
+    if t.able { flags = flags | T_ABLE }
+    if t.signs { flags = flags | T_SIGNS }
+    if t.complete { flags = flags | T_COMPLETE }
+    if t.wants_code { flags = flags | T_WANTS_CODE }
+    if t.space { flags = flags | T_SPACE }
+    o.push_u32_le((t.home + 2).to_u32())
+    o.push_u32_le(flags)
+    o.push_u32_le(t.meta.to_u32())
+    o.push_u32_le(t.last.to_u32())
+    o.push_u32_le(t.remember.to_u32())
+    o.push_u32_le(t.original.to_u32())
+    o.push_u32_le(t.pattern.to_u32())
+    o.push_u32_le(t.output.len().to_u32())
+    o.push_u32_le(t.typed.len().to_u32())
+    o.push_u32_le(t.plain.len().to_u32())
+    o.push_u32_le(t.template.len().to_u32())
+    o.push_u32_le(t.before.len().to_u32())
+    o.push_u32_le(t.dropped.len().to_u32())
+    o.push_u32_le(t.national.len().to_u32())
+    o.push_u32_le(t.formats.len().to_u32())
+    o.push_bytes(t.output)
+    o.push_bytes(t.typed)
+    o.push_bytes(t.plain)
+    o.push_bytes(t.template)
+    o.push_bytes(t.before)
+    o.push_bytes(t.dropped)
+    o.push_bytes(t.national)
+    for f in t.formats { o.push_u32_le(f) }
+}
+
+priv fn load(s: [u8]) -> Typer {
+    let flags = word(s, 4)
+    // The parts stand one after the other.
+    let a = 60 + at(s, 28, 0)
+    let b = a + at(s, 28, 1)
+    let c = b + at(s, 28, 2)
+    let e = c + at(s, 28, 3)
+    let f = e + at(s, 28, 4)
+    let g = f + at(s, 28, 5)
+    let h = g + at(s, 28, 6)
+    let n = at(s, 56, 0)
+    let formats: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { formats.push(word(s, h + i * 4)) }
+    Typer {
+        home: word(s, 0).to_i64() - 2, meta: at(s, 8, 0), able: (flags & T_ABLE) != 0, signs: (flags & T_SIGNS) != 0, complete: (flags & T_COMPLETE) != 0
+        wants_code: (flags & T_WANTS_CODE) != 0, space: (flags & T_SPACE) != 0, last: at(s, 12, 0), remember: at(s, 16, 0), original: at(s, 20, 0), pattern: at(s, 24, 0)
+        output: bytes_of(s[60..a]), typed: bytes_of(s[a..b]), plain: bytes_of(s[b..c]), template: bytes_of(s[c..e]), before: bytes_of(s[e..f]), dropped: bytes_of(s[f..g]), national: bytes_of(s[g..h]), formats
+    }
+}
+
+priv fn with_before(t: Typer, s: [u8]) -> std.bytes.Bytes {
+    let o = bytes_of(t.before)
+    if t.space && o.len() > 0 && o.byte(o.len() - 1) != ' ' { o.push_byte(' ') }
+    o.push_bytes(s)
+    o
+}
+
+priv fn use_space(d: [u8], f: u64, mut t: Typer) { t.space = (at(d, f, F_FLAGS).to_u32() & FF_SPACED) != 0 }
+
+priv fn make_template(d: [u8], f: u64, mut t: Typer, mut m: Rx) -> bool {
+    let prog = at(d, f, F_PROG)
+    let nines = b"999999999999999"
+    let hit = search(d, prog, nines, 0, false, mut m)
+    if hit < 0 {
+        m.bad = FAIL_STATE
+        return false
+    }
+    let n = m.end - hit.to_u64()
+    if n < count_chars(t.national) { return false }
+    let o = std.bytes.Bytes.new()
+    substitute(d, prog, text(d, at(d, f, F_FORMAT)), nines[0..n], 0, mut m, mut o)
+    if o.len() == 0 { return false }
+    t.template = std.bytes.Bytes.new()
+    for b in o.view_of() { t.template.push_byte(if b == '9' { HOLE } else { b }) }
+    true
+}
+
+priv fn next_template(d: [u8], mut t: Typer, mut m: Rx) -> bool {
+    while t.formats.len() > 0 {
+        let f = t.formats[0].to_u64()
+        let pattern = at(d, f, F_PATTERN)
+        if t.pattern == pattern { return false }
+        if make_template(d, f, mut t, mut m) {
+            t.pattern = pattern
+            use_space(d, f, mut t)
+            t.last = 0
+            return true
+        }
+        let rest: Vec<u32> = Vec.with_capacity(t.formats.len())
+        for i in 1..t.formats.len() { rest.push(t.formats[i]) }
+        t.formats = rest
+    }
+    t.able = false
+    false
+}
+
+priv fn narrow(d: [u8], mut t: Typer, mut m: Rx) {
+    let digits = count_chars(t.national)
+    let kept: Vec<u32> = []
+    for x in t.formats {
+        let f = x.to_u64()
+        let n = at(d, f, F_LEADING).to_i64()
+        if n > 0 {
+            let i = digits.to_i64() - 3
+            if i > n - 1 { i = n - 1 }
+            // A short number counts from the end of the list, as Python has it.
+            if i < 0 { i += n }
+            if i < 0 {
+                m.bad = FAIL_INDEX
+                return
+            }
+            if !prefix(d, at(d, f, F_SIZE + i.to_u64() * 2 + 1), t.national, mut m) { continue }
+        }
+        kept.push(x)
+    }
+    t.formats = kept
+}
+
+priv fn list_formats(d: [u8], mut t: Typer, mut m: Rx) {
+    let list = at(d, t.meta, M_INTL_FORMATS)
+    let has_prefix = t.dropped.len() > 0
+    if !t.complete || has_prefix || at(d, list, 0) == 0 { list = at(d, t.meta, M_FORMATS) }
+    for i in 0..at(d, list, 0) {
+        let f = at(d, list, 1 + i)
+        let flags = at(d, f, F_FLAGS).to_u32()
+        let first_only = (flags & FF_FIRST_ONLY) != 0
+        let optional = at(d, f, F_OPTIONAL) == 2
+        if has_prefix {
+            if first_only && !optional && at(d, f, F_CARRIER_RULE) == 0 { continue }
+        } else if !t.complete && !first_only && !optional { continue }
+        if (flags & FF_ELIGIBLE) != 0 { t.formats.push(f.to_u32()) }
+    }
+    narrow(d, mut t, mut m)
+}
+
+/// The number as one of the formats writes it in full, or nothing.
+priv fn try_formats(d: [u8], mut t: Typer, mut m: Rx) -> std.bytes.Bytes {
+    for x in t.formats {
+        let f = x.to_u64()
+        let prog = at(d, f, F_PROG)
+        if !full(d, prog, t.national, mut m) { continue }
+        use_space(d, f, mut t)
+        let o = std.bytes.Bytes.new()
+        substitute(d, prog, text(d, at(d, f, F_FORMAT)), t.national, 0, mut m, mut o)
+        let all = with_before(t, o)
+        let digits = std.bytes.Bytes.new()
+        push_diallable(all, mut digits)
+        if same(digits, t.plain) { return all }
+    }
+    std.bytes.Bytes.new()
+}
+
+/// Puts a digit into the template.
+priv fn fill(c: [u8], mut t: Typer) -> std.bytes.Bytes {
+    let s = t.template.view_of()
+    let later = false
+    let i = t.last
+    while i < s.len() && !later {
+        later = s[i] == HOLE
+        i += 1
+    }
+    if !later {
+        if t.formats.len() == 1 && t.template.len() > 0 { t.able = false }
+        t.pattern = 0
+        return bytes_of(t.typed)
+    }
+    let p: u64 = 0
+    while s[p] != HOLE { p += 1 }
+    let o = bytes_of(s[0..p])
+    o.push_bytes(c)
+    let shown = bytes_of(o)
+    // Python keeps the template's length: a digit takes the place of a hole.
+    o.push_bytes(s[p + 1..s.len()])
+    t.template = o
+    t.last = p
+    shown
+}
+
+priv fn fill_all(mut t: Typer) -> std.bytes.Bytes {
+    if t.national.len() == 0 { return bytes_of(t.before) }
+    let all = bytes_of(t.national)
+    let s = all.view_of()
+    let shown = std.bytes.Bytes.new()
+    let p: u64 = 0
+    while p < s.len() {
+        let n = char_at(s, p).n
+        shown = fill(s[p..p + n], mut t)
+        p += n
+    }
+    if t.able { with_before(t, shown) } else { bytes_of(t.typed) }
+}
+
+priv fn choose(d: [u8], mut t: Typer, mut m: Rx) -> std.bytes.Bytes {
+    if count_chars(t.national) < 3 { return with_before(t, t.national) }
+    list_formats(d, mut t, mut m)
+    let made = try_formats(d, mut t, mut m)
+    if made.len() > 0 { return made }
+    if next_template(d, mut t, mut m) { fill_all(mut t) } else { bytes_of(t.typed) }
+}
+priv fn choose_again(d: [u8], mut t: Typer, mut m: Rx) -> std.bytes.Bytes {
+    t.able = true
+    t.wants_code = false
+    t.formats = []
+    t.last = 0
+    t.template = std.bytes.Bytes.new()
+    t.pattern = 0
+    choose(d, mut t, mut m)
+}
+
+/// Moves the national prefix from the number to what stands before it, and returns it.
+priv fn drop_prefix(d: [u8], mut t: Typer, mut m: Rx) -> std.bytes.Bytes {
+    let s = bytes_of(t.national)
+    let v = s.view_of()
+    let n: u64 = 0
+    let long = false
+    if at(d, t.meta, M_CODE) == 1 {
+        if v.len() == 0 || (v[0] == '1' && v.len() == 1) {
+            m.bad = FAIL_INDEX
+            return std.bytes.Bytes.new()
+        }
+        long = v[0] == '1' && v[1] != '0' && v[1] != '1'
+    }
+    if long {
+        n = 1
+        t.before.push_str("1 ")
+        t.complete = true
+    } else if prefix(d, at(d, t.meta, M_PARSE_PROG), v, mut m) && m.end > 0 {
+        t.complete = true
+        n = m.end
+        t.before.push_bytes(v[0..n])
+    }
+    t.national = bytes_of(v[n..v.len()])
+    bytes_of(v[0..n])
+}
+
+priv fn longer_prefix(d: [u8], mut t: Typer, mut m: Rx) -> bool {
+    if t.dropped.len() > 0 {
+        let whole = bytes_of(t.dropped)
+        whole.push_bytes(t.national)
+        t.national = whole
+        let b = bytes_of(t.before)
+        let v = b.view_of()
+        // Where the prefix stands last; if it is not there, Python's -1 cuts the last character.
+        let cut: u64 = if v.len() > 0 { step_back(v, v.len()) } else { 0 }
+        let from: u64 = 0
+        while true {
+            let hit = find(v, t.dropped, from)
+            if hit < 0 { break }
+            cut = hit.to_u64()
+            from = cut + 1
+        }
+        t.before = bytes_of(v[0..cut])
+    }
+    let old = bytes_of(t.dropped)
+    let new_ = drop_prefix(d, mut t, mut m)
+    !same(old, new_)
+}
+
+priv fn find_idd(d: [u8], mut t: Typer, mut m: Rx) -> bool {
+    let s = bytes_of(t.plain)
+    let v = s.view_of()
+    if !prefix(d, at(d, t.meta, M_IDD_PROG), v, mut m) { return false }
+    let n = m.end
+    if v.len() == 0 {
+        m.bad = FAIL_INDEX
+        return false
+    }
+    t.complete = true
+    t.national = bytes_of(v[n..v.len()])
+    t.before = bytes_of(v[0..n])
+    if v[0] != '+' { t.before.push_byte(' ') }
+    true
+}
+
+priv fn find_code(d: [u8], mut t: Typer) -> bool {
+    let s = bytes_of(t.national)
+    let c = leading_code(d, s)
+    if c.code == 0 { return false }
+    t.national = bytes_of(s.view_of()[c.n..s.len()])
+    let entry = entry_of(d, c.code)
+    if at(d, entry, C_WORLD) == 1 { t.meta = at(d, entry, C_META) } else if main_region(d, entry) != t.home { t.meta = typing_meta(d, main_region(d, entry)) }
+    t.before.push_u64(c.code)
+    t.before.push_byte(' ')
+    t.dropped = std.bytes.Bytes.new()
+    true
+}
+
+priv fn type_key(d: [u8], key: [u8], remember: bool, mut t: Typer, mut m: Rx) -> std.bytes.Bytes {
+    t.typed.push_bytes(key)
+    if remember { t.original = count_chars(t.typed) }
+    let one = count_chars(key) == 1
+    let c: u32 = if one { char_at(key, 0).c } else { 0 }
+    let v = digit_value(c)
+    let digit = bytes_of(key)
+    if !one || (v < 0 && !(is_plus(c) && t.typed.len() == key.len())) {
+        t.able = false
+        t.signs = true
+    } else {
+        if v >= 0 {
+            digit.clear()
+            digit.push_byte(48 + v.to_u8())
+        }
+        t.plain.push_bytes(digit)
+        if c != '+' { t.national.push_bytes(digit) }
+        if remember { t.remember = count_chars(t.plain) }
+    }
+    if !t.able {
+        if t.signs { return bytes_of(t.typed) }
+        if find_idd(d, mut t, mut m) {
+            if find_code(d, mut t) { return choose_again(d, mut t, mut m) }
+        } else if longer_prefix(d, mut t, mut m) {
+            t.before.push_byte(' ')
+            return choose_again(d, mut t, mut m)
+        }
+        return bytes_of(t.typed)
+    }
+    let n = count_chars(t.plain)
+    if n <= 2 { return bytes_of(t.typed) }
+    if n == 3 {
+        if find_idd(d, mut t, mut m) { t.wants_code = true } else {
+            t.dropped = drop_prefix(d, mut t, mut m)
+            return choose(d, mut t, mut m)
+        }
+    }
+    if t.wants_code {
+        if find_code(d, mut t) { t.wants_code = false }
+        let o = bytes_of(t.before)
+        o.push_bytes(t.national)
+        return o
+    }
+    if t.formats.len() == 0 { return choose(d, mut t, mut m) }
+    let shown = fill(digit, mut t)
+    let made = try_formats(d, mut t, mut m)
+    if made.len() > 0 { return made }
+    narrow(d, mut t, mut m)
+    if next_template(d, mut t, mut m) { return fill_all(mut t) }
+    if t.able { with_before(t, shown) } else { bytes_of(t.typed) }
+}
+
+priv fn remembered(t: Typer) -> u64 {
+    if !t.able { return t.original }
+    let a = t.plain.view_of()
+    let b = t.output.view_of()
+    let p: u64 = 0
+    let q: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < t.remember && q < b.len() {
+        let y = char_at(b, q)
+        if char_at(a, p).c == y.c {
+            p += char_at(a, p).n
+            i += 1
+        }
+        q += y.n
+        j += 1
+    }
+    j
+}

@@ -1,0 +1,665 @@
+/// Reading, checking and classifying numbers.
+namespace pnb
+
+/// A phone number as a call hands it over. `nsn` is the national significant number, with its leading zeros.
+@derive(Copy)
+struct Phone {
+    code: i64
+    /// The entry of the calling code, or 0 if there is none.
+    entry: u64
+    nsn: [u8]
+    extension: [u8]
+    raw: [u8]
+    carrier: [u8]
+    flags: u32
+    source: u32
+}
+const HAS_EXTENSION: u32 = 1
+const HAS_RAW: u32 = 2
+const HAS_CARRIER: u32 = 4
+const IS_ZERO: u32 = 8
+const HAS_CODE: u32 = 16
+const IS_ITALIAN: u32 = 32
+
+const FROM_PLUS: u32 = 1
+const FROM_IDD: u32 = 5
+const FROM_BARE_CODE: u32 = 10
+const FROM_DEFAULT: u32 = 20
+
+const E164: i64 = 0
+const INTERNATIONAL: i64 = 1
+const NATIONAL: i64 = 2
+const RFC3966: i64 = 3
+
+const FIXED_LINE: u32 = 0
+const MOBILE: u32 = 1
+const FIXED_OR_MOBILE: u32 = 2
+const UNKNOWN: u32 = 99
+
+const POSSIBLE: u32 = 0
+const BAD_CODE: u32 = 1
+const TOO_SHORT: u32 = 2
+const TOO_LONG: u32 = 3
+const LOCAL_ONLY: u32 = 4
+const BAD_LENGTH: u32 = 5
+
+/// Region arguments: an index of the names, or one of these.
+const NO_REGION: i64 = -1
+const NULL_REGION: i64 = -2
+
+/// The regions a call names: as it is written, and in capitals.
+@derive(Copy)
+struct Region {
+    exact: i64
+    upper: i64
+}
+/// The two halves travel in one integer, each 2 higher than it is.
+priv fn unpack(r: i64) -> Region { Region { exact: (r & 0xFFFFFFFF) - 2, upper: (r >> 32) - 2 } }
+
+priv fn name_flags(d: [u8], r: i64) -> u32 { if r < 0 { 0 } else { word(d, name_at(d, r.to_u64()) + 12) } }
+priv fn name_text(d: [u8], r: u64) -> [u8] { text(d, at(d, name_at(d, r), 0)) }
+priv fn is_supported(d: [u8], r: i64) -> bool { (name_flags(d, r) & NAME_SUPPORTED) != 0 }
+priv fn region_meta(d: [u8], r: i64) -> u64 { if r < 0 { 0 } else { at(d, name_at(d, r.to_u64()), 1) } }
+
+priv fn entry_of(d: [u8], code: u64) -> u64 { if code < 1000 { at(d, at(d, 0, H_DIRECT), code) } else { 0 } }
+priv fn main_region(d: [u8], entry: u64) -> i64 { if entry == 0 { NO_REGION } else { at(d, entry, C_REGIONS).to_i64() } }
+
+/// The metadata of a region, or of the calling code itself when the region is "001".
+priv fn meta_for(d: [u8], entry: u64, r: i64) -> u64 {
+    if (name_flags(d, r) & NAME_WORLD) != 0 { return if entry != 0 && at(d, entry, C_WORLD) == 1 { at(d, entry, C_META) } else { 0 } }
+    region_meta(d, r)
+}
+
+priv fn desc_of(d: [u8], meta: u64, which: u64) -> u64 { at(d, meta, M_DESCS + which) }
+
+priv fn has_length(d: [u8], list: u64, count: u64, n: u64) -> bool {
+    for i in 0..count { if at(d, list, i) == n { return true } }
+    false
+}
+
+/// The whole number against the pattern of a description.
+priv fn fits(d: [u8], desc: u64, nsn: [u8], mut m: Rx) -> bool { desc != 0 && full(d, at(d, desc, N_PROG), nsn, mut m) }
+
+/// The length and the pattern.
+priv fn matches(d: [u8], desc: u64, nsn: [u8], mut m: Rx) -> bool {
+    if desc == 0 { return false }
+    let n = at(d, desc, N_LENGTHS)
+    if n > 0 && !has_length(d, desc + N_FIRST * 4, n, count_chars(nsn)) { return false }
+    full(d, at(d, desc, N_PROG), nsn, mut m)
+}
+
+/// The kinds to try, in order, and the numbers they have in the library.
+const KIND_DESCS: [u64; 8] = [D_PREMIUM, D_TOLL_FREE, D_SHARED, D_VOIP, D_PERSONAL, D_PAGER, D_UAN, D_VOICEMAIL]
+const KIND_TYPES: [u32; 8] = [4, 3, 5, 6, 7, 8, 9, 10]
+
+priv fn kind_in(d: [u8], meta: u64, nsn: [u8], mut m: Rx) -> u32 {
+    if !matches(d, desc_of(d, meta, D_GENERAL), nsn, mut m) { return UNKNOWN }
+    for i in 0..8 { if matches(d, desc_of(d, meta, KIND_DESCS[i]), nsn, mut m) { return KIND_TYPES[i] } }
+    let alike = (at(d, meta, M_FLAGS).to_u32() & MF_SAME) != 0
+    if matches(d, desc_of(d, meta, D_FIXED), nsn, mut m) {
+        if alike || matches(d, desc_of(d, meta, D_MOBILE), nsn, mut m) { return FIXED_OR_MOBILE }
+        return FIXED_LINE
+    }
+    if !alike && matches(d, desc_of(d, meta, D_MOBILE), nsn, mut m) { return MOBILE }
+    UNKNOWN
+}
+
+priv fn region_of(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> i64 {
+    if entry == 0 { return NO_REGION }
+    let n = at(d, entry, C_COUNT)
+    if n == 1 { return main_region(d, entry) }
+    for i in 0..n {
+        let r = at(d, entry, C_REGIONS + i).to_i64()
+        let meta = region_meta(d, r)
+        if meta == 0 { continue }
+        if at(d, meta, M_LEADING) != 0 {
+            if prefix(d, at(d, meta, M_LEADING_PROG), nsn, mut m) { return r }
+        } else if kind_in(d, meta, nsn, mut m) != UNKNOWN { return r }
+    }
+    NO_REGION
+}
+
+priv fn kind_of(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> u32 {
+    let meta = meta_for(d, entry, region_of(d, entry, nsn, mut m))
+    if meta == 0 { UNKNOWN } else { kind_in(d, meta, nsn, mut m) }
+}
+
+priv fn valid_in(d: [u8], entry: u64, code: i64, nsn: [u8], r: Region, mut m: Rx) -> bool {
+    let world = (name_flags(d, r.exact) & NAME_WORLD) != 0
+    let meta = meta_for(d, entry, r.upper)
+    if meta == 0 || (!world && at(d, meta, M_CODE).to_i64() != code) { return false }
+    kind_in(d, meta, nsn, mut m) != UNKNOWN
+}
+priv fn is_valid(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> bool {
+    let r = region_of(d, entry, nsn, mut m)
+    r >= 0 && valid_in(d, entry, at(d, entry, C_CODE).to_i64(), nsn, Region { exact: r, upper: r }, mut m)
+}
+
+priv fn desc_for_kind(d: [u8], meta: u64, kind: i64) -> u64 {
+    let which: u64 = if kind == 4 { D_PREMIUM } else if kind == 3 { D_TOLL_FREE } else if kind == 1 { D_MOBILE } else if kind == 0 || kind == 2 { D_FIXED } else if kind == 5 { D_SHARED } else if kind == 6 { D_VOIP } else if kind == 7 { D_PERSONAL } else if kind == 8 { D_PAGER } else if kind == 9 { D_UAN } else if kind == 10 { D_VOICEMAIL } else { D_GENERAL }
+    desc_of(d, meta, which)
+}
+
+priv fn has_lengths(d: [u8], desc: u64) -> bool {
+    desc != 0 && (at(d, desc, N_LENGTHS) != 1 || word(d, desc + N_FIRST * 4) != MAX)
+}
+
+priv fn check_length(d: [u8], n: u64, meta: u64, kind: i64, mut m: Rx) -> u32 {
+    let desc = desc_for_kind(d, meta, kind)
+    if kind == 2 && !has_lengths(d, desc) { return check_length(d, n, meta, 1, mut m) }
+    if desc == 0 { return BAD_LENGTH }
+    let general = desc_of(d, meta, D_GENERAL)
+    let own = at(d, desc, N_LENGTHS)
+    let from = if own > 0 || general == 0 { desc } else { general }
+    let count = at(d, from, N_LENGTHS)
+    let list = from + N_FIRST * 4
+    let local = has_length(d, desc + (N_FIRST + own) * 4, at(d, desc, N_LOCALS), n)
+    // The second list, for a number that may be a mobile one too.
+    let list2: u64 = 0
+    let count2: u64 = 0
+    if kind == 2 {
+        let mobile = desc_of(d, meta, D_MOBILE)
+        if has_lengths(d, mobile) {
+            let own2 = at(d, mobile, N_LENGTHS)
+            let from2 = if own2 > 0 || general == 0 { mobile } else { general }
+            list2 = from2 + N_FIRST * 4
+            count2 = at(d, from2, N_LENGTHS)
+            if has_length(d, mobile + (N_FIRST + own2) * 4, at(d, mobile, N_LOCALS), n) { local = true }
+        }
+    }
+    if local { return LOCAL_ONLY }
+    if count + count2 == 0 {
+        m.bad = FAIL_INDEX
+        return BAD_LENGTH
+    }
+    // One list is in the order it was given in; two are sorted together.
+    let low = std.i64.MAX
+    let high = std.i64.MIN
+    if count2 == 0 {
+        low = word(d, list).to_i32().to_i64()
+        high = word(d, list + (count - 1) * 4).to_i32().to_i64()
+    } else {
+        for i in 0..count + count2 {
+            let x = word(d, if i < count { list + i * 4 } else { list2 + (i - count) * 4 }).to_i32().to_i64()
+            if x < low { low = x }
+            if x > high { high = x }
+        }
+    }
+    let k = n.to_i64()
+    if low == k { return POSSIBLE }
+    if low > k { return TOO_SHORT }
+    if high < k { return TOO_LONG }
+    if has_length(d, list, count, n) || has_length(d, list2, count2, n) { POSSIBLE } else { BAD_LENGTH }
+}
+
+priv fn possible(d: [u8], entry: u64, nsn: [u8], kind: i64, mut m: Rx) -> u32 {
+    if entry == 0 { return BAD_CODE }
+    let meta = at(d, entry, C_META)
+    if meta == 0 { return BAD_LENGTH }
+    check_length(d, count_chars(nsn), meta, kind, mut m)
+}
+
+// ---- Cleaning text ---------------------------------------------------------------------------------------
+
+priv fn unwanted_end(c: u32) -> bool { c == '_' || (c != '#' && !is_word(c)) }
+
+/// `s` without the characters at its end that no number ends with.
+priv fn trimmed_end(s: [u8]) -> u64 {
+    let e = s.len()
+    while e > 0 {
+        let p = step_back(s, e)
+        if !unwanted_end(char_at(s, p).c) { return e }
+        e = p
+    }
+    0
+}
+
+/// Where a second number starts: a slash, spaces, an x. The length if there is none.
+priv fn second_number(s: [u8]) -> u64 {
+    for i in 0..s.len() {
+        if s[i] != '/' && s[i] != '\\' { continue }
+        let p = i + 1
+        while p < s.len() && s[p] == ' ' { p += 1 }
+        if p < s.len() && s[p] == 'x' { return i }
+    }
+    s.len()
+}
+
+/// The part of `s` that may be a number.
+priv fn possible_number(s: [u8]) -> [u8] {
+    let p: u64 = 0
+    while p < s.len() {
+        let ch = char_at(s, p)
+        if is_plus(ch.c) || is_decimal(ch.c) {
+            let tail = s[p..s.len()]
+            let e = trimmed_end(tail)
+            return s[p..p + second_number(tail[0..e])]
+        }
+        p += ch.n
+    }
+    s[0..0]
+}
+
+priv fn plus_length(s: [u8]) -> u64 {
+    let p: u64 = 0
+    while p < s.len() {
+        let ch = char_at(s, p)
+        if !is_plus(ch.c) { break }
+        p += ch.n
+    }
+    p
+}
+
+priv fn is_viable(d: [u8], s: [u8], mut m: Rx) -> bool {
+    if s.len() < 2 || count_chars(s) < 2 { return false }
+    // The usual case by hand: plus signs, then three digits with only punctuation between them, then anything of a number.
+    let p: u64 = 0
+    while p < s.len() && s[p] == '+' { p += 1 }
+    let digits: u64 = 0
+    while p < s.len() && digits < 3 {
+        let c = s[p].to_u32()
+        if c >= '0' && c <= '9' { digits += 1 } else if c >= 0x80 || !(is_punct(c) || c == '*' || c == 'X') { break }
+        p += 1
+    }
+    if digits == 3 {
+        while p < s.len() {
+            let c = s[p].to_u32()
+            if c >= 0x80 || !(is_punct(c) || c == '*' || (c >= '0' && c <= '9') || is_alpha(c)) { break }
+            p += 1
+        }
+        if p == s.len() { return true }
+    }
+    full(d, at(d, 0, H_FIXED + P_VIABLE), s, mut m)
+}
+
+priv fn has_three_letters(s: [u8]) -> bool {
+    let n: u64 = 0
+    for b in s {
+        if is_alpha(b.to_u32()) {
+            n += 1
+            if n == 3 { return true }
+        }
+    }
+    false
+}
+
+const KEYPAD: [u8; 26] = b"22233344455566677778889999"
+
+/// The digit on the key of a letter or digit, or 0. A dotless i and a long s have capitals of their own in ASCII.
+priv fn key_digit(c: u32) -> u8 {
+    if c >= '0' && c <= '9' { return c.to_u8() }
+    if is_alpha(c) { return KEYPAD[((c | 32) - 'a').to_u64()] }
+    if c == 0x131 { return '4' }
+    if c == 0x17F { return '7' }
+    0
+}
+
+priv fn push_digits(s: [u8], keep: bool, mut o: std.bytes.Bytes) {
+    let p: u64 = 0
+    while p < s.len() {
+        let b = s[p]
+        if b < 0x80 {
+            if (b >= '0' && b <= '9') || keep { o.push_byte(b) }
+            p += 1
+            continue
+        }
+        let ch = char_at(s, p)
+        let v = digit_value(ch.c)
+        if v >= 0 { o.push_byte(48 + v.to_u8()) } else if keep { o.push_bytes(s[p..p + ch.n]) }
+        p += ch.n
+    }
+}
+
+priv fn push_keys(s: [u8], keep: bool, mut o: std.bytes.Bytes) {
+    let p: u64 = 0
+    while p < s.len() {
+        let ch = char_at(s, p)
+        let k = key_digit(ch.c)
+        if k != 0 { o.push_byte(k) } else if keep { o.push_bytes(s[p..p + ch.n]) }
+        p += ch.n
+    }
+}
+
+priv fn normalize(s: [u8], mut o: std.bytes.Bytes) { if has_three_letters(s) { push_keys(s, false, mut o) } else { push_digits(s, false, mut o) } }
+
+priv fn push_diallable(s: [u8], mut o: std.bytes.Bytes) {
+    for b in s { if (b >= '0' && b <= '9') || b == '+' || b == '*' || b == '#' { o.push_byte(b) } }
+}
+
+/// Digits, letters in capitals, and the symbols that group numbers, in ASCII.
+priv fn push_grouping(s: [u8], mut o: std.bytes.Bytes) {
+    let p: u64 = 0
+    while p < s.len() {
+        let ch = char_at(s, p)
+        let c = ch.c
+        if c < 0x80 {
+            let b = c.to_u8()
+            if b >= 'a' && b <= 'z' { o.push_byte(b - 32) } else if is_alpha(c) || (b >= '0' && b <= '9') || b == '-' || b == '/' || b == ' ' || b == '.' { o.push_byte(b) }
+        } else if c == 0x131 { o.push_byte('I') } else if c == 0x17F { o.push_byte('S') } else if c == 0xFF0D || (c >= 0x2010 && c <= 0x2015) || c == 0x2212 { o.push_byte('-') } else if c == 0xFF0F { o.push_byte('/') } else if c == 0x3000 || c == 0x2060 { o.push_byte(' ') } else if c == 0xFF0E { o.push_byte('.') }
+        p += ch.n
+    }
+}
+
+/// An extension at the end of a number: where the number stops and the span of the digits.
+@derive(Copy)
+struct Extension {
+    cut: u64
+    a: u64
+    b: u64
+}
+
+priv fn find_extension(d: [u8], s: [u8], mut m: Rx) -> Extension {
+    let none = Extension { cut: s.len(), a: 0, b: 0 }
+    // Plain digits and punctuation cannot hold one.
+    let plain_ = true
+    for b in s { if !((b >= '0' && b <= '9') || b == ' ' || b == '-' || b == '.' || b == '(' || b == ')' || b == '+' || b == '/') { plain_ = false } }
+    if plain_ { return none }
+    let hit = search(d, at(d, 0, H_FIXED + P_EXTENSION), s, 0, false, mut m)
+    if hit < 0 { return none }
+    let found = none
+    for g in 1..7 {
+        let span = group(m, g)
+        if span.on {
+            found = Extension { cut: hit.to_u64(), a: span.a, b: span.b }
+            break
+        }
+    }
+    if found.b > found.a && is_viable(d, s[0..hit.to_u64()], mut m) { found } else { none }
+}
+
+// ---- Parsing ---------------------------------------------------------------------------------------------
+
+/// Why a number was refused; the wrapper has the exception for each.
+struct Refused { why: u32 }
+const LONG_TEXT: u32 = 1
+const BAD_CONTEXT: u32 = 2
+const NOT_VIABLE: u32 = 3
+const BAD_REGION: u32 = 4
+const SHORT_AFTER_IDD: u32 = 5
+const UNKNOWN_CODE: u32 = 6
+const NOTHING_AFTER_PLUS: u32 = 7
+const SHORT_NUMBER: u32 = 8
+const LONG_NUMBER: u32 = 9
+const NO_METADATA: u32 = 10
+const LOST_METADATA: u32 = 11
+
+/// What a parse gives, also when it is refused halfway: `set` says which fields the caller sees.
+struct Parsed {
+    set: u32
+    code: i64
+    entry: u64
+    nsn: std.bytes.Bytes
+    /// The leading zeros of the number, 0 if it is not one of those with any.
+    zeros: u64
+    source: u32
+    extension: std.bytes.Bytes
+    carrier: std.bytes.Bytes
+}
+const SET_RAW: u32 = 1
+const SET_EXTENSION: u32 = 2
+const SET_CODE: u32 = 4
+const SET_SOURCE: u32 = 8
+const SET_NUMBER: u32 = 16
+const SET_CARRIER: u32 = 32
+
+priv fn new_parsed() -> Parsed {
+    Parsed { set: 0, code: 0, entry: 0, nsn: std.bytes.Bytes.new(), zeros: 0, source: 0, extension: std.bytes.Bytes.new(), carrier: std.bytes.Bytes.new() }
+}
+/// The parsed number the way the other functions take one.
+priv fn as_phone(n: Parsed, raw: [u8]) -> Phone from { n, raw } {
+    let flags = HAS_CODE | HAS_RAW
+    if n.extension.len() > 0 { flags = flags | HAS_EXTENSION }
+    if n.carrier.len() > 0 { flags = flags | HAS_CARRIER }
+    if n.zeros > 0 { flags = flags | IS_ITALIAN }
+    if all_zero(n.nsn) { flags = flags | IS_ZERO }
+    Phone { code: n.code, entry: n.entry, nsn: n.nsn.view_of(), extension: n.extension.view_of(), raw, carrier: n.carrier.view_of(), flags, source: n.source }
+}
+priv fn all_zero(s: [u8]) -> bool {
+    for b in s { if b != '0' { return false } }
+    true
+}
+/// The national number of a national significant number, as text.
+priv fn without_zeros(s: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i + 1 < s.len() && s[i] == '0' { i += 1 }
+    s[i..s.len()]
+}
+
+/// A calling code at the start of `s`, and its length; 0 if there is none.
+@derive(Copy)
+struct Code {
+    code: u64
+    n: u64
+}
+priv fn leading_code(d: [u8], s: [u8]) -> Code {
+    if s.len() == 0 || s[0] == '0' { return Code { code: 0, n: 0 } }
+    let v: u64 = 0
+    for i in 0..3 {
+        if i >= s.len() || s[i] < '0' || s[i] > '9' { break }
+        v = v * 10 + (s[i] - '0').to_u64()
+        if entry_of(d, v) != 0 { return Code { code: v, n: i + 1 } }
+    }
+    Code { code: 0, n: 0 }
+}
+
+/// Drops a plus sign or an international prefix, and all that is not a digit. Says where the calling code comes from.
+priv fn strip_international(d: [u8], s: [u8], prog: u64, mut o: std.bytes.Bytes, mut m: Rx) -> u32 {
+    if s.len() == 0 { return FROM_DEFAULT }
+    let plus = plus_length(s)
+    if plus > 0 {
+        normalize(s[plus..s.len()], mut o)
+        return FROM_PLUS
+    }
+    normalize(s, mut o)
+    if !prefix(d, prog, o.view_of(), mut m) { return FROM_DEFAULT }
+    let e = m.end
+    // A calling code cannot start with a zero.
+    if e < o.len() && o.byte(e) == '0' { return FROM_DEFAULT }
+    o.consume(e)
+    FROM_IDD
+}
+
+/// A number without its national prefix. `rest` starts with what a transform rule made, then comes `s` from `from`.
+struct Stripped {
+    done: bool
+    carrier: Group
+    made: std.bytes.Bytes
+    from: u64
+}
+priv fn strip_national(d: [u8], s: [u8], meta: u64, mut m: Rx) -> Stripped {
+    let none = Group { on: false, a: 0, b: 0 }
+    let same_ = Stripped { done: false, carrier: Group { on: true, a: 0, b: 0 }, made: std.bytes.Bytes.new(), from: 0 }
+    let prog = at(d, meta, M_PARSE_PROG)
+    if s.len() == 0 || prog == 0 || !prefix(d, prog, s, mut m) { return same_ }
+    let e = m.end
+    let groups = word(d, prog).to_u64()
+    let first = group(m, 1)
+    let rule = text(d, at(d, meta, M_TRANSFORM))
+    if rule.len() > 0 && groups == 0 { m.bad = FAIL_INDEX }
+    let made = std.bytes.Bytes.new()
+    let carrier = Group { on: true, a: 0, b: 0 }
+    if rule.len() > 0 && group(m, groups).on {
+        expand(rule, groups, s, 0, mut m, mut made)
+        if groups > 1 { carrier = first }
+    } else if groups > 0 { carrier = if first.on { first } else { none } }
+    let general = desc_of(d, meta, D_GENERAL)
+    if fits(d, general, s, mut m) {
+        let still = false
+        if made.len() == 0 { still = fits(d, general, s[e..s.len()], mut m) } else {
+            let whole = std.bytes.Bytes.new()
+            whole.push_bytes(made)
+            whole.push_bytes(s[e..s.len()])
+            still = fits(d, general, whole, mut m)
+        }
+        if !still { return same_ }
+    }
+    Stripped { done: true, carrier, made, from: e }
+}
+
+/// Finds the calling code of `s`, or takes the one of `meta`. The rest goes to `o`.
+priv fn extract_code(d: [u8], s: [u8], meta: u64, keep: bool, mut n: Parsed, mut o: std.bytes.Bytes, mut m: Rx) -> u64 fails { Refused } {
+    o.clear()
+    if s.len() == 0 { return 0 }
+    let source = strip_international(d, s, if meta == 0 { 0 } else { at(d, meta, M_INTL_PROG) }, mut o, mut m)
+    if keep {
+        n.source = source
+        n.set = n.set | SET_SOURCE
+    }
+    if source != FROM_DEFAULT {
+        if o.len() <= 2 { fail Refused { why: SHORT_AFTER_IDD } }
+        let c = leading_code(d, o)
+        if c.code == 0 { fail Refused { why: UNKNOWN_CODE } }
+        n.code = c.code.to_i64()
+        n.set = n.set | SET_CODE
+        o.consume(c.n)
+        return c.code
+    }
+    if meta != 0 {
+        let code = at(d, meta, M_CODE)
+        let own = std.bytes.Bytes.new()
+        own.push_u64(code)
+        if starts(o, own) {
+            let rest = std.bytes.Bytes.new()
+            let tail = o.view_of()[own.len()..o.len()]
+            let cut = strip_national(d, tail, meta, mut m)
+            rest.push_bytes(cut.made)
+            rest.push_bytes(tail[cut.from..tail.len()])
+            let general = desc_of(d, meta, D_GENERAL)
+            if (!fits(d, general, o, mut m) && fits(d, general, rest, mut m)) || check_length(d, o.len(), meta, 99, mut m) == TOO_LONG {
+                if keep { n.source = FROM_BARE_CODE }
+                n.code = code.to_i64()
+                n.set = n.set | SET_CODE
+                o = rest
+                return code
+            }
+        }
+    }
+    n.code = 0
+    n.set = n.set | SET_CODE
+    o.clear()
+    0
+}
+
+const CONTEXT: [u8; 15] = b";phone-context="
+
+/// Whether an RFC 3966 context is a global number or a domain name.
+priv fn good_context(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    let p: u64 = 0
+    if s[0] == '+' {
+        let digits: u64 = 0
+        p = 1
+        while p < s.len() {
+            let ch = char_at(s, p)
+            if is_decimal(ch.c) { digits += 1 } else if !(ch.c == '-' || ch.c == '.' || ch.c == '(' || ch.c == ')') { return false }
+            p += ch.n
+        }
+        return digits > 0
+    }
+    // Labels between dots; each starts and ends with a letter or digit, and the last starts with a letter.
+    let before: u32 = '.'
+    let letter = false
+    while p < s.len() {
+        let ch = char_at(s, p)
+        let c = ch.c
+        if c == '.' {
+            if before == '.' || before == '-' { return false }
+        } else if c == '-' {
+            if before == '.' { return false }
+        } else if !(is_alpha(c) || is_decimal(c)) { return false } else if before == '.' { letter = is_alpha(c) }
+        before = c
+        p += ch.n
+    }
+    letter && before != '-'
+}
+
+/// The number inside the text, from its RFC 3966 parts if it has them. `joined` holds it when it is not one piece.
+priv fn national_part(s: [u8], mut joined: std.bytes.Bytes) -> bool fails { Refused } {
+    let c = find(s, CONTEXT, 0)
+    if c < 0 { return false }
+    let from = c.to_u64() + CONTEXT.len()
+    let to = find(s, b";", from)
+    let context = s[from..if to < 0 { s.len() } else { to.to_u64() }]
+    if !good_context(context) { fail Refused { why: BAD_CONTEXT } }
+    if context[0] == '+' { joined.push_bytes(context) }
+    let tel = find(s, b"tel:", 0)
+    let a: u64 = if tel < 0 { 0 } else { tel.to_u64() + 4 }
+    if a < c.to_u64() { joined.push_bytes(s[a..c.to_u64()]) }
+    true
+}
+
+priv fn parse_text(d: [u8], s: [u8], r: Region, keep: bool, check: bool, mut n: Parsed, mut m: Rx) fails { Refused } {
+    if s.len() > 250 && count_chars(s) > 250 { fail Refused { why: LONG_TEXT } }
+    let joined = std.bytes.Bytes.new()
+    let split = national_part(s, mut joined)?
+    parse_number(d, if split { joined.view_of() } else { possible_number(s) }, r, keep, check, mut n, mut m)?
+}
+
+priv fn parse_number(d: [u8], part: [u8], r: Region, keep: bool, check: bool, mut n: Parsed, mut m: Rx) fails { Refused } {
+    let isdn = find(part, b";isub=", 0)
+    let s = if isdn > 0 { part[0..isdn.to_u64()] } else { part }
+    if !is_viable(d, s, mut m) { fail Refused { why: NOT_VIABLE } }
+    let plus = plus_length(s)
+    if check && !is_supported(d, r.exact) && plus == 0 { fail Refused { why: BAD_REGION } }
+    if keep { n.set = n.set | SET_RAW }
+    let e = find_extension(d, s, mut m)
+    if e.b > e.a {
+        n.extension.push_bytes(s[e.a..e.b])
+        n.set = n.set | SET_EXTENSION
+    }
+    s = s[0..e.cut]
+    let meta = region_meta(d, r.upper)
+    let o = std.bytes.Bytes.with_capacity(40)
+    let why: u32 = 0
+    let code = try { extract_code(d, s, meta, keep, mut n, mut o, mut m)? } catch { Refused { why: w } => {
+        why = w
+        0
+    } }
+    if why != 0 {
+        if why != UNKNOWN_CODE || plus == 0 || plus > s.len() { fail Refused { why } }
+        code = extract_code(d, s[plus..s.len()], meta, keep, mut n, mut o, mut m)?
+        if code == 0 { fail Refused { why: NOTHING_AFTER_PLUS } }
+    }
+    if code != 0 {
+        n.entry = entry_of(d, code)
+        if main_region(d, n.entry) != r.exact {
+            meta = at(d, n.entry, C_META)
+            if meta == 0 { fail Refused { why: LOST_METADATA } }
+        }
+    } else {
+        normalize(s, mut o)
+        if r.upper != NULL_REGION {
+            if meta == 0 { fail Refused { why: NO_METADATA } }
+            code = at(d, meta, M_CODE)
+            n.code = code.to_i64()
+            n.entry = entry_of(d, code)
+        } else if keep { n.source = 0 }
+    }
+    if o.len() < 2 { fail Refused { why: SHORT_NUMBER } }
+    if meta != 0 {
+        let whole = o.view_of()
+        let cut = strip_national(d, whole, meta, mut m)
+        if cut.done {
+            let rest = std.bytes.Bytes.with_capacity(40)
+            rest.push_bytes(cut.made)
+            rest.push_bytes(whole[cut.from..whole.len()])
+            let v = check_length(d, rest.len(), meta, 99, mut m)
+            if v != TOO_SHORT && v != LOCAL_ONLY && v != BAD_LENGTH {
+                if keep && cut.carrier.b > cut.carrier.a {
+                    n.carrier.push_bytes(whole[cut.carrier.a..cut.carrier.b])
+                    n.set = n.set | SET_CARRIER
+                }
+                o = rest
+            }
+        }
+    }
+    if o.len() < 2 { fail Refused { why: SHORT_NUMBER } }
+    if o.len() > 17 { fail Refused { why: LONG_NUMBER } }
+    let digits = o.view_of()
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits[zeros] == '0' { zeros += 1 }
+    n.zeros = zeros
+    n.set = n.set | SET_NUMBER
+    // Ten leading zeros are the most that count.
+    n.nsn.push_bytes(digits[if zeros > 10 { zeros - 10 } else { 0 }..digits.len()])
+}

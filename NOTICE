@@ -1,0 +1,6 @@
+phonenumbers-blood is a rewrite in Blood of phonenumbers 9.0.46, the Python port by David Drysdale of Google's libphonenumber.
+Both are under the Apache License 2.0 (see LICENSE), and so is this.
+
+Changes: the parsing, checking, formatting, matching and lookup code was written anew in Blood, with a new Python wrapper.
+The numbering plans, formats and names of places, carriers, time zones and countries are the original's data, laid out anew in
+phonenumbers_blood/_data. This package is not made or endorsed by the authors of the originals.

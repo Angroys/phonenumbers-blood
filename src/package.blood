@@ -1,0 +1,4 @@
+Package {
+    name: "pnb"
+    ffi: Ffi { symbols: ["pnb_*"] }
+}

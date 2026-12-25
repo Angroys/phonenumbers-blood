@@ -1,0 +1,127 @@
+/// Reading UTF-8 text (with lone surrogates, as Python hands them over) and the character classes of the library.
+namespace pnb
+
+/// The character at `p` and its length in bytes. Bytes that are not UTF-8 count as characters of their own.
+@derive(Copy)
+struct Ch {
+    c: u32
+    n: u64
+}
+
+priv fn char_at(s: [u8], p: u64) -> Ch {
+    let a = s[p].to_u32()
+    if a < 0x80 { return Ch { c: a, n: 1 } }
+    let left = s.len() - p
+    if a >= 0xF0 && left >= 4 {
+        return Ch { c: ((a & 7) << 18) | ((s[p + 1].to_u32() & 63) << 12) | ((s[p + 2].to_u32() & 63) << 6) | (s[p + 3].to_u32() & 63), n: 4 }
+    }
+    if a >= 0xE0 && a < 0xF0 && left >= 3 {
+        return Ch { c: ((a & 15) << 12) | ((s[p + 1].to_u32() & 63) << 6) | (s[p + 2].to_u32() & 63), n: 3 }
+    }
+    if a >= 0xC0 && a < 0xE0 && left >= 2 { return Ch { c: ((a & 31) << 6) | (s[p + 1].to_u32() & 63), n: 2 } }
+    Ch { c: a, n: 1 }
+}
+
+/// Where the character before `p` starts; `p` is above 0.
+priv fn step_back(s: [u8], p: u64) -> u64 {
+    let q = p - 1
+    while q > 0 && (s[q] & 0xC0) == 0x80 && p - q < 4 { q -= 1 }
+    q
+}
+
+/// The number of characters.
+priv fn count_chars(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if (b & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+priv fn push_char(mut o: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        o.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        o.push_byte((0xC0 | (c >> 6)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        o.push_byte((0xE0 | (c >> 12)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        o.push_byte((0xF0 | (c >> 18)).to_u8())
+        o.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Whether a sorted table of (first, last) pairs holds `c`.
+priv fn in_ranges(t: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = t.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > t[mid * 2 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    lo * 2 < t.len() && t[lo * 2] <= c
+}
+
+/// The digit value, as Python's `unicodedata.digit` has it, or -1.
+priv fn digit_value(c: u32) -> i32 {
+    if c < 0x80 { return if c >= '0' && c <= '9' { c.to_i32() - 48 } else { -1 } }
+    let lo: u64 = 0
+    let hi = DIGITS.len() / 3
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c > DIGITS[mid * 3 + 1] { lo = mid + 1 } else { hi = mid }
+    }
+    if lo * 3 < DIGITS.len() && DIGITS[lo * 3] <= c { return (DIGITS[lo * 3 + 2] + c - DIGITS[lo * 3]).to_i32() }
+    -1
+}
+
+/// `\d`
+priv fn is_decimal(c: u32) -> bool {
+    if c < 0x80 { return c >= '0' && c <= '9' }
+    in_ranges(DECIMALS, c)
+}
+/// `\w`
+priv fn is_word(c: u32) -> bool {
+    if c < 0x80 { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+    in_ranges(WORDS, c)
+}
+/// `\s`
+priv fn is_space(c: u32) -> bool {
+    if c < 0x80 { return c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) }
+    in_ranges(SPACES, c)
+}
+priv fn is_alpha(c: u32) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') }
+priv fn is_plus(c: u32) -> bool { c == '+' || c == 0xFF0B }
+
+/// The punctuation a phone number may hold.
+priv fn is_punct(c: u32) -> bool {
+    if c < 0x80 {
+        return c == '-' || c == ' ' || c == '.' || c == '(' || c == ')' || c == '/' || c == 'x' || c == '[' || c == ']' || c == '~'
+    }
+    if c < 0x2000 { return c == 0xA0 || c == 0xAD }
+    (c >= 0x2010 && c <= 0x2015) || c == 0x2212 || c == 0x30FC || (c >= 0xFF0D && c <= 0xFF0F) || c == 0x200B || c == 0x2060
+        || c == 0x3000 || c == 0xFF08 || c == 0xFF09 || c == 0xFF3B || c == 0xFF3D || c == 0x2053 || c == 0x223C || c == 0xFF5E
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+priv fn starts(s: [u8], p: [u8]) -> bool { s.len() >= p.len() && same(s[0..p.len()], p) }
+priv fn ends(s: [u8], p: [u8]) -> bool { s.len() >= p.len() && same(s[s.len() - p.len()..s.len()], p) }
+
+/// Where `p` starts in `s` at or after `from`, or -1.
+priv fn find(s: [u8], p: [u8], from: u64) -> i64 {
+    if from > s.len() { return -1 }
+    if p.len() == 0 { return from.to_i64() }
+    let i = from
+    while i + p.len() <= s.len() {
+        if s[i] == p[0] && same(s[i..i + p.len()], p) { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
