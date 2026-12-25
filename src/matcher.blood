@@ -1,0 +1,274 @@
+/// Finding numbers in text.
+namespace pnb
+
+const POSSIBLE_ONLY: i64 = 0
+const VALID_ONLY: i64 = 1
+const STRICT: i64 = 2
+const EXACT: i64 = 3
+
+/// One search: the text, what it asks for, and the tries that are left.
+struct Finder {
+    region_: Region
+    leniency: i64
+    tries: i64
+    found: Parsed
+    a: u64
+    b: u64
+}
+
+priv fn is_open(c: u32) -> bool { c == '(' || c == '[' || c == 0xFF08 || c == 0xFF3B }
+
+/// A letter or sign that cannot stand next to a number: Latin letters, money signs, a percent sign.
+priv fn blocks(c: u32) -> bool {
+    if c < 0x80 { return is_alpha(c) || c == '$' || c == '%' }
+    in_ranges(LATIN, c) || in_ranges(CURRENCY, c)
+}
+
+priv fn split(s: [u8]) -> Vec<Group> {
+    let all: Vec<Group> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s[i] == '-' {
+            all.push(Group { on: true, a: from, b: i })
+            from = i + 1
+        }
+    }
+    all.push(Group { on: true, a: from, b: s.len() })
+    all
+}
+
+/// The runs of digits in `s`, with an empty first one if it does not start with a digit.
+priv fn split_digits(s: [u8]) -> Vec<Group> {
+    let all: Vec<Group> = []
+    let from: u64 = 0
+    let p: u64 = 0
+    while p < s.len() {
+        let ch = char_at(s, p)
+        if is_decimal(ch.c) {
+            p += ch.n
+            continue
+        }
+        all.push(Group { on: true, a: from, b: p })
+        while p < s.len() && !is_decimal(char_at(s, p).c) { p += char_at(s, p).n }
+        from = p
+    }
+    if from < s.len() || all.len() == 0 { all.push(Group { on: true, a: from, b: s.len() }) }
+    all
+}
+
+priv fn stays_grouped(d: [u8], ph: Phone, s: [u8], made: [u8], groups: Vec<Group>) -> bool {
+    let from: u64 = 0
+    if ph.source != FROM_DEFAULT {
+        let code = std.bytes.Bytes.new()
+        code.push_i64(ph.code)
+        let hit = find(s, code, 0)
+        if hit >= 0 { from = hit.to_u64() + code.len() }
+    }
+    for i in 0..groups.len() {
+        let g = made[groups[i].a..groups[i].b]
+        let hit = find(s, g, from)
+        if hit < 0 { return false }
+        from = hit.to_u64() + g.len()
+        if i == 0 && from < s.len() {
+            let meta = region_meta(d, main_region(d, ph.entry))
+            if meta != 0 && text(d, at(d, meta, M_NATIONAL_PREFIX)).len() > 0 && digit_value(char_at(s, from).c) >= 0 {
+                return starts(s[hit.to_u64()..s.len()], ph.nsn)
+            }
+        }
+    }
+    find(s[from..s.len()], ph.extension, 0) >= 0
+}
+
+priv fn exactly_grouped(ph: Phone, s: [u8], made: [u8], groups: Vec<Group>) -> bool {
+    let own = split_digits(s)
+    let n = own.len()
+    if n == 1 { return true }
+    let i = n.to_i64() - if (ph.flags & HAS_EXTENSION) != 0 { 2 } else { 1 }
+    let span = own[i.to_u64()]
+    if find(s[span.a..span.b], ph.nsn, 0) >= 0 { return true }
+    let j = groups.len() - 1
+    while j > 0 && i >= 0 {
+        let x = own[i.to_u64()]
+        let y = groups[j]
+        if !same(s[x.a..x.b], made[y.a..y.b]) { return false }
+        j -= 1
+        i -= 1
+    }
+    if i < 0 { return false }
+    let x = own[i.to_u64()]
+    ends(s[x.a..x.b], made[groups[0].a..groups[0].b])
+}
+
+priv fn grouping_ok(d: [u8], ph: Phone, candidate: [u8], exact: bool, mut m: Rx) -> bool {
+    let s = std.bytes.Bytes.new()
+    push_digits(candidate, true, mut s)
+    let made = std.bytes.Bytes.new()
+    format_phone(d, ph, RFC3966, mut m, mut made)
+    let all = made.view_of()
+    let end = find(all, b";", 0)
+    let b: u64 = if end < 0 { all.len() } else { end.to_u64() }
+    let a = (find(all, b"-", 0) + 1).to_u64()
+    let body = all[if a > b { b } else { a }..b]
+    let groups = split(body)
+    if exact {
+        if exactly_grouped(ph, s, body, groups) { return true }
+    } else if stays_grouped(d, ph, s, body, groups) { return true }
+    let table = at(d, 0, H_ALT)
+    for i in 0..at(d, 0, H_ALT_COUNT) {
+        if at(d, table, i * 2).to_i64() != ph.code { continue }
+        let list = at(d, table, i * 2 + 1)
+        for j in 0..at(d, list, 0) {
+            let f = at(d, list, 1 + j)
+            if at(d, f, F_LEADING) > 0 && !prefix(d, at(d, f, F_SIZE + 1), ph.nsn, mut m) { continue }
+            let other = std.bytes.Bytes.new()
+            apply(d, at(d, f, F_PROG), text(d, at(d, f, F_FORMAT)), s.view_of()[0..0], ph.nsn, RFC3966, mut m, mut other)
+            let parts = split(other)
+            if exact {
+                if exactly_grouped(ph, s, other, parts) { return true }
+            } else if stays_grouped(d, ph, s, other, parts) { return true }
+        }
+    }
+    false
+}
+
+priv fn too_many_slashes(ph: Phone, s: [u8]) -> bool {
+    let first = find(s, b"/", 0)
+    if first < 0 { return false }
+    let second = find(s, b"/", first.to_u64() + 1)
+    if second < 0 { return false }
+    if ph.source == FROM_PLUS || ph.source == FROM_BARE_CODE {
+        let digits = std.bytes.Bytes.new()
+        push_digits(s[0..first.to_u64()], false, mut digits)
+        let code = std.bytes.Bytes.new()
+        code.push_i64(ph.code)
+        if same(digits, code) { return find(s, b"/", second.to_u64() + 1) >= 0 }
+    }
+    true
+}
+
+/// An x stands for an extension, or two of them for a carrier code before the number itself.
+priv fn x_ok(d: [u8], ph: Phone, core: Core, s: [u8], mut m: Rx) -> bool {
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s[i] == 'x' || s[i] == 'X' {
+            if s[i + 1] == 'x' || s[i + 1] == 'X' {
+                i += 1
+                if compare_text(d, core, s[i..s.len()], mut m) != NSN_MATCH { return false }
+            } else {
+                let digits = std.bytes.Bytes.new()
+                push_digits(s[i..s.len()], false, mut digits)
+                if (ph.flags & HAS_EXTENSION) == 0 || !same(digits, ph.extension) { return false }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn prefix_ok(d: [u8], ph: Phone, mut m: Rx) -> bool {
+    if ph.source != FROM_DEFAULT { return true }
+    let meta = region_meta(d, main_region(d, ph.entry))
+    if meta == 0 { return true }
+    let f = choose_format(d, at(d, meta, M_FORMATS), ph.nsn, mut m)
+    if f == 0 || text(d, at(d, f, F_RULE)).len() == 0 || at(d, f, F_OPTIONAL) == 2 || (at(d, f, F_FLAGS).to_u32() & FF_FIRST_ONLY) != 0 { return true }
+    let digits = std.bytes.Bytes.new()
+    push_digits(ph.raw, false, mut digits)
+    strip_national(d, digits, meta, mut m).done
+}
+
+priv fn verify(d: [u8], ph: Phone, core: Core, s: [u8], leniency: i64, mut m: Rx) -> bool {
+    if leniency == POSSIBLE_ONLY {
+        let v = possible(d, ph.entry, ph.nsn, 99, mut m)
+        return v == POSSIBLE || v == LOCAL_ONLY
+    }
+    if leniency > EXACT || leniency < 0 {
+        m.bad = FAIL_STATE
+        return false
+    }
+    if !is_valid(d, ph.entry, ph.nsn, mut m) || !x_ok(d, ph, core, s, mut m) { return false }
+    if leniency == VALID_ONLY { return prefix_ok(d, ph, mut m) }
+    !too_many_slashes(ph, s) && prefix_ok(d, ph, mut m) && grouping_ok(d, ph, s, leniency == EXACT, mut m)
+}
+
+/// Whether `t[a..b]` is a number.
+priv fn check_candidate(d: [u8], t: [u8], a: u64, b: u64, mut w: Finder, mut m: Rx) -> bool {
+    let s = t[a..b]
+    if !full(d, at(d, 0, H_FIXED + P_BRACKETS), s, mut m) || search(d, at(d, 0, H_FIXED + P_PAGES), s, 0, false, mut m) >= 0 || m.bad != 0 { return false }
+    if w.leniency >= VALID_ONLY {
+        if a > 0 {
+            let first: u32 = if s.len() > 0 { char_at(s, 0).c } else { 0 }
+            if !is_open(first) && !is_plus(first) && blocks(char_at(t, step_back(t, a)).c) { return false }
+        }
+        if b < t.len() && blocks(char_at(t, b).c) { return false }
+    }
+    let n = new_parsed()
+    let ok = try {
+        parse_text(d, s, w.region_, true, true, mut n, mut m)?
+        true
+    } catch { Refused { why: _ } => false }
+    if !ok || !verify(d, as_phone(n, s), core_of(n), s, w.leniency, mut m) || m.bad != 0 { return false }
+    n.set = n.set & (SET_NUMBER | SET_CODE | SET_EXTENSION)
+    n.source = 0
+    n.carrier.clear()
+    w.found = move n
+    w.a = a
+    w.b = b
+    true
+}
+
+priv fn check_inside(d: [u8], t: [u8], a: u64, b: u64, mut w: Finder, mut m: Rx) -> bool {
+    let s = t[a..b]
+    for i in 0..6 {
+        let prog = at(d, 0, H_FIXED + P_INNER + i)
+        let from: u64 = 0
+        let first = true
+        while w.tries > 0 && m.bad == 0 {
+            let hit = search(d, prog, s, from, false, mut m)
+            if hit < 0 { break }
+            let span = group(m, 1)
+            from = m.end
+            if first {
+                if check_candidate(d, t, a, a + trimmed_end(s[0..hit.to_u64()]), mut w, mut m) { return true }
+                w.tries -= 1
+                first = false
+            }
+            if check_candidate(d, t, a + span.a, a + span.a + trimmed_end(s[span.a..span.b]), mut w, mut m) { return true }
+            w.tries -= 1
+        }
+    }
+    false
+}
+
+/// Finds the next number at or after `from`.
+priv fn find_number(d: [u8], t: [u8], start: u64, shortest: i64, mut w: Finder, mut m: Rx) -> bool {
+    let prog = at(d, 0, H_FIXED + P_CANDIDATE)
+    let p = start
+    while p < t.len() && w.tries > 0 {
+        let c = t[p].to_u32()
+        let n: u64 = 1
+        if c >= 0x80 {
+            let ch = char_at(t, p)
+            c = ch.c
+            n = ch.n
+        }
+        if !(is_decimal(c) || is_plus(c) || is_open(c)) || !match_at(d, prog, t, p, false, mut m) {
+            if m.bad != 0 { return false }
+            p += n
+            continue
+        }
+        let s = t[p..m.end]
+        let e = p + second_number(s)
+        if count_chars(t[p..e]).to_i64() >= shortest {
+            let s2 = t[p..e]
+            let skip = search(d, at(d, 0, H_FIXED + P_DATE), s2, 0, false, mut m) >= 0
+            if !skip && search(d, at(d, 0, H_FIXED + P_TIME), s2, 0, false, mut m) >= 0 {
+                skip = match_at(d, at(d, 0, H_FIXED + P_TIME_REST), t, e, false, mut m)
+            }
+            if !skip && (check_candidate(d, t, p, e, mut w, mut m) || check_inside(d, t, p, e, mut w, mut m)) { return true }
+            if m.bad != 0 { return false }
+            w.tries -= 1
+        }
+        p = e
+    }
+    false
+}

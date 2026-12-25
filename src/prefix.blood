@@ -1,0 +1,192 @@
+/// What a number starts with, in words: places, carriers and time zones by prefix, and the names of countries.
+/// A file holds, for each length of prefix, sorted keys and the record of each. A record is a list of (language, name).
+namespace pnb
+
+const PREFIX_MAGIC: u32 = 0x31504E50
+const X_LONGEST: u64 = 2
+/// How many text keys, and where their (text, record) pairs are.
+const X_NAMES: u64 = 3
+const X_NAMES_AT: u64 = 4
+/// Then for each length from 1: how many keys, where they are, where their records are.
+const X_LENGTHS: u64 = 5
+const X_MOST: u64 = 18
+
+priv fn less(a: [u8], b: [u8]) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+priv fn build_prefix(t: [u8], mut b: Builder) fails { BadSource } {
+    for i in 0..X_LENGTHS + X_MOST * 3 { b.out.push_u32_le(0) }
+    b.out.put_u32_le(0, PREFIX_MAGIC)
+    if take(t, mut b)? != PREFIX_MAGIC { fail BadSource {} }
+    b.out.put_u32_le(X_LONGEST * 4, take(t, mut b)?)
+    let count = take(t, mut b)?
+    let records: Vec<u32> = []
+    for i in 0..count {
+        let n = take(t, mut b)?
+        let words: Vec<u32> = [n]
+        for j in 0..n * 2 {
+            let g = take_text(t, mut b)?
+            words.push(copy_text(t, g, mut b))
+        }
+        records.push(put_words(mut b, words))
+    }
+    // The keys come sorted by length, then by value.
+    for n in 1..X_MOST + 1 {
+        let keys = take(t, mut b)?
+        if keys == 0 { continue }
+        let values: Vec<u32> = []
+        let from = b.out.len().to_u32()
+        for i in 0..keys {
+            if n > 9 {
+                b.out.push_u32_le(take(t, mut b)?)
+                b.out.push_u32_le(take(t, mut b)?)
+            } else { b.out.push_u32_le(take(t, mut b)?) }
+            let r = take(t, mut b)?.to_u64()
+            if r >= records.len() { fail BadSource {} }
+            values.push(records[r])
+        }
+        let to = put_words(mut b, values)
+        let slot = (X_LENGTHS + (n - 1) * 3) * 4
+        b.out.put_u32_le(slot, keys)
+        b.out.put_u32_le(slot + 4, from)
+        b.out.put_u32_le(slot + 8, to)
+    }
+    let names = take(t, mut b)?
+    let pairs: Vec<u32> = []
+    for i in 0..names {
+        let g = take_text(t, mut b)?
+        pairs.push(copy_text(t, g, mut b))
+        let r = take(t, mut b)?.to_u64()
+        if r >= records.len() { fail BadSource {} }
+        pairs.push(records[r])
+    }
+    let off = put_words(mut b, pairs)
+    b.out.put_u32_le(X_NAMES * 4, names)
+    b.out.put_u32_le(X_NAMES_AT * 4, off)
+    b.out.put_u32_le(4, b.out.len().to_u32())
+}
+
+@export("pnb_build_prefix")
+pub fn build_prefix_file(source: [u8], mut out: [u8]) -> i64 {
+    let b = Builder { at: 0, out: std.bytes.Bytes.with_capacity(source.len()), texts: Map.new(), progs: Map.new() }
+    let ok = try {
+        build_prefix(source, mut b)?
+        true
+    } catch { BadSource {} => false }
+    if !ok { return -9 }
+    hand_over(b.out, new_rx(), mut out)
+}
+
+/// The record of the first `n` digits, whose value is `v`; 0 if there is none.
+priv fn record_of(x: [u8], n: u64, v: u64) -> u64 {
+    let slot = X_LENGTHS + (n - 1) * 3
+    let count = at(x, 0, slot)
+    let keys = at(x, 0, slot + 1)
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = if n > 9 { at(x, keys, mid * 2) | (at(x, keys, mid * 2 + 1) << 32) } else { at(x, keys, mid) }
+        if k == v { return at(x, at(x, 0, slot + 2), mid) }
+        if k < v { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// The name for a language in a record, or 0.
+priv fn in_record(x: [u8], r: u64, lang: [u8]) -> u64 {
+    for i in 0..at(x, r, 0) { if same(text(x, at(x, r, 1 + i * 2)), lang) { return at(x, r, 2 + i * 2) } }
+    0
+}
+
+priv fn joined(a: [u8], b: [u8]) -> std.bytes.Bytes {
+    let o = bytes_of(a)
+    o.push_byte('_')
+    o.push_bytes(b)
+    o
+}
+
+/// The language that fits best. Flags: 1 there is a script, 2 there is a region.
+priv fn best_name(x: [u8], r: u64, lang: [u8], script: [u8], place: [u8], flags: i64) -> u64 {
+    if flags != 0 {
+        let all = bytes_of(lang)
+        if (flags & 1) != 0 { all = joined(all, script) }
+        if (flags & 2) != 0 { all = joined(all, place) }
+        if same(all, b"zh_TW") || same(all, b"zh_HK") || same(all, b"zh_MO") {
+            let hit = in_record(x, r, b"zh_Hant")
+            if hit != 0 { return hit }
+        }
+        let hit = in_record(x, r, all)
+        if hit == 0 && (flags & 1) != 0 { hit = in_record(x, r, joined(lang, script)) }
+        if hit == 0 && (flags & 2) != 0 { hit = in_record(x, r, joined(lang, place)) }
+        if hit != 0 { return hit }
+    } else if same(lang, b"zh_TW") || same(lang, b"zh_HK") || same(lang, b"zh_MO") {
+        let hit = in_record(x, r, b"zh_Hant")
+        if hit != 0 { return hit }
+    }
+    let hit = in_record(x, r, lang)
+    if hit != 0 || same(lang, b"zh") || same(lang, b"ja") || same(lang, b"ko") { return hit }
+    in_record(x, r, b"en")
+}
+
+/// The value of the first digits of `s`: how many there are, up to `most`, and the value for each length.
+priv fn lead_values(s: [u8], most: u64, mut values: [u64; 19]) -> u64 {
+    let v: u64 = 0
+    let n: u64 = 0
+    while n < most && n < s.len() && n < X_MOST && s[n] >= '0' && s[n] <= '9' {
+        v = v * 10 + (s[n] - '0').to_u64()
+        n += 1
+        values[n] = v
+    }
+    n
+}
+
+/// Finds the longest prefix of the digits `s` that has a name for the language, or with flag 4 the longest at all.
+/// Returns 1, or 1 more than where the name (or the record) is.
+@export("pnb_prefix")
+pub fn prefix_name(x: [u8], s: [u8], lang: [u8], script: [u8], place: [u8], flags: i64, longest: i64) -> i64 {
+    let values: [u64; 19] = [0; 19]
+    let most = if longest > 0 { longest.to_u64() } else { 0 }
+    let n = lead_values(s, most, mut values)
+    while n > 0 {
+        let r = record_of(x, n, values[n])
+        if r != 0 {
+            if (flags & 4) != 0 { return r.to_i64() + 1 }
+            let name = best_name(x, r, lang, script, place, flags)
+            if name != 0 { return name.to_i64() + 1 }
+        }
+        n -= 1
+    }
+    1
+}
+
+/// The record of a text key: 1, or 1 more than where it is.
+@export("pnb_named")
+pub fn named(x: [u8], key: [u8]) -> i64 { named_record(x, key).to_i64() + 1 }
+
+priv fn named_record(x: [u8], key: [u8]) -> u64 {
+    let pairs = at(x, 0, X_NAMES_AT)
+    let lo: u64 = 0
+    let hi = at(x, 0, X_NAMES)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let k = text(x, at(x, pairs, mid * 2))
+        if same(k, key) { return at(x, pairs, mid * 2 + 1) }
+        if less(k, key) { lo = mid + 1 } else { hi = mid }
+    }
+    0
+}
+
+/// The name of a region in a language. A star stands for "as in this other language".
+@export("pnb_region_name")
+pub fn region_name(x: [u8], key: [u8], lang: [u8]) -> i64 {
+    let r = named_record(x, key)
+    if r == 0 { return 1 }
+    let name = in_record(x, r, lang)
+    let s = text(x, name)
+    if s.len() > 0 && s[0] == '*' { name = in_record(x, r, s[1..s.len()]) }
+    name.to_i64() + 1
+}

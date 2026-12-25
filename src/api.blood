@@ -1,0 +1,288 @@
+/// The calls that Python makes. Each reads the metadata file `d` in place and keeps nothing.
+namespace pnb
+
+priv fn fail_code(m: Rx) -> i64 { -(m.bad.to_i64()) }
+
+priv fn set32(v: u32, at_: u64, mut out: [u8]) {
+    out[at_] = (v & 255).to_u8()
+    out[at_ + 1] = ((v >> 8) & 255).to_u8()
+    out[at_ + 2] = ((v >> 16) & 255).to_u8()
+    out[at_ + 3] = (v >> 24).to_u8()
+}
+priv fn set64(v: u64, at_: u64, mut out: [u8]) {
+    set32((v & 0xFFFFFFFF).to_u32(), at_, mut out)
+    set32((v >> 32).to_u32(), at_ + 4, mut out)
+}
+
+/// Writes a parsed number: code, number, why it was refused, which fields are set, source, zeros, and two lengths and texts.
+priv fn put_parsed(n: Parsed, why: u32, base: u64, mut out: [u8]) {
+    set64(n.code.to_u64(), base, mut out)
+    let v: u64 = 0
+    if (n.set & SET_NUMBER) != 0 { for c in without_zeros(n.nsn.view_of()) { v = v * 10 + (c - '0').to_u64() } }
+    set64(v, base + 8, mut out)
+    set32(why, base + 16, mut out)
+    set32(n.set, base + 20, mut out)
+    set32(n.source, base + 24, mut out)
+    set32(n.zeros.to_u32(), base + 28, mut out)
+    set32(n.extension.len().to_u32(), base + 32, mut out)
+    set32(n.carrier.len().to_u32(), base + 36, mut out)
+    let p = base + 40
+    for c in n.extension.view_of() {
+        out[p] = c
+        p += 1
+    }
+    for c in n.carrier.view_of() {
+        out[p] = c
+        p += 1
+    }
+}
+
+/// Reads a number. Flags: 1 keep what was read, 2 the region has to be a known one.
+/// `out` has room for 1500 bytes.
+@export("pnb_parse")
+pub fn parse(d: [u8], s: [u8], r: i64, flags: i64, mut out: [u8]) -> i64 {
+    let n = new_parsed()
+    let m = new_rx()
+    let why = try {
+        parse_text(d, s, unpack(r), (flags & 1) != 0, (flags & 2) != 0, mut n, mut m)?
+        0
+    } catch { Refused { why: w } => w }
+    if m.bad != 0 { return fail_code(m) }
+    put_parsed(n, why, 0, mut out)
+    1
+}
+
+@export("pnb_format")
+pub fn format(d: [u8], entry: i64, nsn: [u8], extension: [u8], kind: i64, mut out: [u8]) -> i64 {
+    let m = new_rx()
+    let o = std.bytes.Bytes.with_capacity(48)
+    format_phone(d, Phone { code: 0, entry: entry.to_u64(), nsn, extension, raw: nsn[0..0], carrier: nsn[0..0], flags: 0, source: 0 }, kind, mut m, mut o)
+    hand_over(o, m, mut out)
+}
+
+const W_CARRIER: i64 = 1
+const W_CUSTOM: i64 = 2
+const W_MOBILE: i64 = 3
+const W_ABROAD: i64 = 4
+const W_ORIGINAL: i64 = 5
+const W_LETTERS: i64 = 6
+const W_ONE_FORMAT: i64 = 7
+
+/// The other ways to write a number. `more` is a carrier code or a list of formats, `flags` the HAS and IS constants.
+@export("pnb_write")
+pub fn write(d: [u8], op: i64, entry: i64, nsn: [u8], extension: [u8], raw: [u8], carrier: [u8], r: i64, flags: i64, source: i64, arg: i64, more: [u8], mut out: [u8]) -> i64 {
+    let m = new_rx()
+    let o = std.bytes.Bytes.with_capacity(48)
+    let ph = Phone { code: 0, entry: entry.to_u64(), nsn, extension, raw, carrier, flags: flags.to_u32(), source: source.to_u32() }
+    if op == W_CARRIER { format_carrier(d, ph, more, mut m, mut o) } else if op == W_CUSTOM { format_custom(d, more, ph, arg, mut m, mut o) } else if op == W_MOBILE { format_mobile(d, ph, unpack(r), arg != 0, mut m, mut o) } else if op == W_ABROAD { format_abroad(d, ph, unpack(r), mut m, mut o) } else if op == W_ORIGINAL { format_original(d, ph, unpack(r), mut m, mut o) } else if op == W_LETTERS { format_letters(d, ph, unpack(r), mut m, mut o) } else if op == W_ONE_FORMAT {
+        let f = at(more, at(more, 0, 0), 1)
+        apply(more, at(more, f, F_PROG), text(more, at(more, f, F_FORMAT)), text(more, at(more, f, F_RULE)), nsn, arg, mut m, mut o)
+    } else { return -(FAIL_STATE.to_i64()) }
+    hand_over(o, m, mut out)
+}
+
+priv fn yes(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+/// The one region of the calling code where the number is valid: -1 for none, 1048576 for several.
+priv fn only_region(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> i64 {
+    if entry == 0 { return -1 }
+    let found: i64 = -1
+    let n = at(d, entry, C_COUNT)
+    if n == 1 { return main_region(d, entry) }
+    for i in 0..n {
+        let r = at(d, entry, C_REGIONS + i).to_i64()
+        if valid_in(d, entry, at(d, entry, C_CODE).to_i64(), nsn, Region { exact: r, upper: r }, mut m) {
+            if found >= 0 { return 1048576 }
+            found = r
+        }
+    }
+    found
+}
+
+/// Questions about a number. The answer is 2 higher than it is, so that -1 can be one.
+@export("pnb_ask")
+pub fn ask(d: [u8], op: i64, entry_: i64, nsn: [u8], r: i64, arg: i64) -> i64 {
+    let m = new_rx()
+    let entry = entry_.to_u64()
+    let who = unpack(r)
+    let a: i64 = match op {
+        0 => kind_of(d, entry, nsn, mut m).to_i64()
+        1 => region_of(d, entry, nsn, mut m)
+        2 => yes(is_valid(d, entry, nsn, mut m))
+        3 => yes(valid_in(d, entry, arg, nsn, who, mut m))
+        4 => possible(d, entry, nsn, arg, mut m).to_i64()
+        5 => yes(can_dial_from_abroad(d, entry, nsn, mut m))
+        6 => surplus(d, entry, nsn, arg.to_u64(), mut m)
+        7 => area_length(d, Phone { code: 0, entry, nsn, extension: nsn[0..0], raw: nsn[0..0], carrier: nsn[0..0], flags: arg.to_u32(), source: 0 }, mut m).to_i64()
+        8 => destination_length(d, Phone { code: 0, entry, nsn, extension: nsn[0..0], raw: nsn[0..0], carrier: nsn[0..0], flags: 0, source: 0 }, mut m).to_i64()
+        9 => only_region(d, entry, nsn, mut m)
+        20 => yes(short_possible_in(d, entry, nsn, who.exact))
+        21 => yes(short_possible(d, entry, nsn))
+        22 => yes(short_valid_in(d, entry, nsn, who.exact, mut m))
+        23 => yes(short_valid(d, entry, nsn, mut m))
+        24 => cost_in(d, entry, nsn, who.exact, mut m).to_i64()
+        25 => cost(d, entry, nsn, mut m).to_i64()
+        26 => yes(short_matches(d, entry, nsn, short_region(d, entry, nsn, mut m), D_CARRIER, mut m))
+        27 => yes(short_matches(d, entry, nsn, who.exact, D_CARRIER, mut m))
+        28 => yes(short_matches(d, entry, nsn, who.exact, D_SMS, mut m))
+        _ => -2
+    }
+    if m.bad != 0 { fail_code(m) } else { a + 2 }
+}
+
+/// Questions about a text, answered the same way.
+@export("pnb_ask_text")
+pub fn ask_text(d: [u8], op: i64, s: [u8], r: i64) -> i64 {
+    let m = new_rx()
+    let a: i64 = 0
+    if op == 0 { a = yes(is_viable(d, s, mut m)) } else if op == 1 {
+        a = if count_chars(s) <= 250 && is_viable(d, s, mut m) {
+            let e = find_extension(d, s, mut m)
+            yes(has_three_letters(s[0..e.cut]))
+        } else { 0 }
+    } else if op == 2 { a = yes(is_emergency(d, s, unpack(r), true, mut m)) } else if op == 3 { a = yes(is_emergency(d, s, unpack(r), false, mut m)) } else if op == 4 {
+        let c = leading_code(d, s)
+        a = (c.code * 8 + c.n).to_i64()
+    } else { a = -2 }
+    if m.bad != 0 { fail_code(m) } else { a + 2 }
+}
+
+/// Texts made from a text. The last two write (where the number ends, where the extension is) and (where the number is).
+@export("pnb_text")
+pub fn text_work(d: [u8], op: i64, s: [u8], mut out: [u8]) -> i64 {
+    let m = new_rx()
+    let o = std.bytes.Bytes.with_capacity(s.len() + 16)
+    if op == 0 { push_digits(s, false, mut o) } else if op == 1 { push_digits(s, true, mut o) } else if op == 2 { push_diallable(s, mut o) } else if op == 3 { push_keys(s, true, mut o) } else if op == 4 { normalize(s, mut o) } else if op == 5 { o.push_bytes(possible_number(s)) } else if op == 6 {
+        let e = find_extension(d, s, mut m)
+        o.push_bytes(s[e.a..e.b])
+        o.push_u32_le(e.cut.to_u32())
+    }
+    hand_over(o, m, mut out)
+}
+
+/// Compares a number with a text. `zeros` is -1 for a number without leading zeros.
+@export("pnb_same")
+pub fn same_number(d: [u8], code: i64, entry: i64, national: [u8], extension: [u8], zeros: i64, s: [u8]) -> i64 {
+    let m = new_rx()
+    let r = compare_text(d, Core { code, entry: entry.to_u64(), national, extension, zeros }, s, mut m)
+    if m.bad != 0 { fail_code(m) } else { r.to_i64() + 1 }
+}
+@export("pnb_same_texts")
+pub fn same_texts(d: [u8], a: [u8], b: [u8]) -> i64 {
+    let m = new_rx()
+    let r = compare_texts(d, a, b, mut m)
+    if m.bad != 0 { fail_code(m) } else { r.to_i64() + 1 }
+}
+
+/// Finds the next number in a text. Writes where it starts and ends in bytes, how many characters into the rest it starts
+/// and how many it has, the tries that are left, and the number. Returns 1 for none, 2 for one.
+@export("pnb_find")
+pub fn find_next(d: [u8], t: [u8], from: i64, r: i64, leniency: i64, tries: i64, shortest: i64, mut out: [u8]) -> i64 {
+    let m = new_rx()
+    let w = Finder { region_: unpack(r), leniency, tries, found: new_parsed(), a: 0, b: 0 }
+    let start = from.to_u64()
+    let hit = find_number(d, t, start, shortest, mut w, mut m)
+    if m.bad != 0 { return fail_code(m) }
+    set64(if w.tries > 0 { w.tries.to_u64() } else { 0 }, 16, mut out)
+    if !hit { return 1 }
+    set64(w.a, 0, mut out)
+    set64(w.b, 8, mut out)
+    set32(count_chars(t[start..w.a]).to_u32(), 24, mut out)
+    set32(count_chars(t[w.a..w.b]).to_u32(), 28, mut out)
+    put_parsed(w.found, 0, 32, mut out)
+    2
+}
+
+/// Checks a candidate the way the matcher does, for one leniency.
+@export("pnb_verify")
+pub fn verify_one(d: [u8], op: i64, code: i64, entry: i64, nsn: [u8], extension: [u8], zeros: i64, raw: [u8], flags: i64, source: i64, s: [u8], groups: [u8]) -> i64 {
+    let m = new_rx()
+    let ph = Phone { code, entry: entry.to_u64(), nsn, extension, raw, carrier: s[0..0], flags: flags.to_u32(), source: source.to_u32() }
+    let core = Core { code, entry: ph.entry, national: if zeros > 0 { without_zeros(nsn) } else { nsn }, extension, zeros }
+    let a = if op == 10 { too_many_slashes(ph, s) } else if op == 11 { prefix_ok(d, ph, mut m) } else if op == 12 { stays_grouped(d, ph, s, groups, split(groups)) } else if op == 13 { exactly_grouped(ph, s, groups, split(groups)) } else if op == 14 { x_ok(d, ph, core, s, mut m) } else { verify(d, ph, core, s, op, mut m) }
+    if m.bad != 0 { fail_code(m) } else { yes(a) + 2 }
+}
+
+/// As-you-type formatting. Operations: 0 a new state, 1 a key (2 to remember where it goes), 3 the digits so far put
+/// into the template again, 4 the remembered position. Writes the length of the text, the text, and the new state.
+@export("pnb_type")
+pub fn type_one(d: [u8], op: i64, home: i64, state: [u8], key: [u8], mut out: [u8]) -> i64 {
+    let m = new_rx()
+    if op == 4 { return remembered(load(state)).to_i64() + 1 }
+    let t = if op == 0 { new_typer(d, unpack(home).upper) } else { load(state) }
+    if op == 1 || op == 2 {
+        let shown = type_key(d, key, op == 2, mut t, mut m)
+        t.output = shown
+    }
+    let o = std.bytes.Bytes.with_capacity(200)
+    if op == 3 {
+        let shown = fill_all(mut t)
+        o.push_u32_le(shown.len().to_u32())
+        o.push_bytes(shown)
+    } else {
+        o.push_u32_le(t.output.len().to_u32())
+        o.push_bytes(t.output)
+    }
+    save(t, mut o)
+    hand_over(o, m, mut out)
+}
+
+// ---- Steps of a parse, for the private functions of the original ----------------------------------------------
+
+/// Drops an international prefix, given as a pattern: the source, then the rest.
+@export("pnb_drop_idd")
+pub fn drop_idd(pattern: [u8], s: [u8], mut out: [u8]) -> i64 {
+    let made = std.bytes.Bytes.new()
+    made.push_u32_le(0)
+    compile(pattern, false, mut made)
+    let m = new_rx()
+    let o = std.bytes.Bytes.new()
+    let source = strip_international(made, s, 4, mut o, mut m)
+    o.push_u32_le(source)
+    hand_over(o, m, mut out)
+}
+
+/// Drops the national prefix by the metadata at `meta`: done, whether there is a carrier code, its length, it, the rest.
+@export("pnb_drop_prefix")
+pub fn drop_national(d: [u8], meta: i64, s: [u8], mut out: [u8]) -> i64 {
+    let m = new_rx()
+    let cut = strip_national(d, s, meta.to_u64(), mut m)
+    let o = std.bytes.Bytes.new()
+    o.push_u32_le(if cut.done { 1 } else { 0 })
+    o.push_u32_le(if cut.carrier.on { 1 } else { 0 })
+    o.push_u32_le((cut.carrier.b - cut.carrier.a).to_u32())
+    o.push_bytes(s[cut.carrier.a..cut.carrier.b])
+    o.push_bytes(cut.made)
+    o.push_bytes(s[cut.from..s.len()])
+    hand_over(o, m, mut out)
+}
+
+/// Finds the calling code: a parsed number with the fields it sets, then the rest of the text.
+@export("pnb_find_code")
+pub fn find_calling_code(d: [u8], meta: i64, s: [u8], keep: i64, mut out: [u8]) -> i64 {
+    let m = new_rx()
+    let n = new_parsed()
+    let rest = std.bytes.Bytes.new()
+    let why = try {
+        extract_code(d, s, meta.to_u64(), keep != 0, mut n, mut rest, mut m)?
+        0
+    } catch { Refused { why: w } => w }
+    if m.bad != 0 { return fail_code(m) }
+    if out.len() < 64 + rest.len() { return -(FAILED + 64 + rest.len().to_i64()) }
+    put_parsed(n, why, 0, mut out)
+    if why != 0 { return 1 }
+    let p: u64 = 40
+    for c in rest.view_of() {
+        out[p] = c
+        p += 1
+    }
+    1 + rest.len().to_i64()
+}
+
+/// The example number of a description, and whether there is one: 1 for none, or 1 more than where its text is.
+@export("pnb_example")
+pub fn example(d: [u8], meta: i64, which: i64) -> i64 {
+    if meta <= 0 || which < 0 || which >= DESCS.to_i64() { return 1 }
+    let desc = desc_of(d, meta.to_u64(), which.to_u64())
+    if desc == 0 { 1 } else { at(d, desc, N_EXAMPLE).to_i64() + 1 }
+}

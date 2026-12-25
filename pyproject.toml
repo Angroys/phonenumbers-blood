@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phonenumbers-blood"
+version = "9.0.46"
+description = "phonenumbers, rebuilt in Blood: parse, check, format and find phone numbers"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.9"
+
+[tool.setuptools]
+packages = ["phonenumbers_blood", "phonenumbers_blood.data", "phonenumbers_blood.shortdata", "phonenumbers_blood.geodata",
+            "phonenumbers_blood.carrierdata", "phonenumbers_blood.tzdata"]
+
+[tool.setuptools.package-data]
+phonenumbers_blood = ["_core.dylib", "_data/*.bin"]

@@ -1,0 +1,96 @@
+/// Short numbers: emergency services, information lines, and what they cost.
+namespace pnb
+
+const COST_FREE: u32 = 0
+const COST_STANDARD: u32 = 1
+const COST_PREMIUM: u32 = 2
+const COST_UNKNOWN: u32 = 3
+
+priv fn short_meta(d: [u8], r: i64) -> u64 { if r < 0 { 0 } else { at(d, name_at(d, r.to_u64()), 2) } }
+
+/// Whether the region uses the calling code.
+priv fn dials(d: [u8], entry: u64, r: i64) -> bool {
+    if entry == 0 || r < 0 { return false }
+    for i in 0..at(d, entry, C_COUNT) { if at(d, entry, C_REGIONS + i) == r.to_u64() { return true } }
+    false
+}
+
+priv fn short_length_ok(d: [u8], meta: u64, nsn: [u8]) -> bool {
+    let desc = desc_of(d, meta, D_GENERAL)
+    desc != 0 && has_length(d, desc + N_FIRST * 4, at(d, desc, N_LENGTHS), count_chars(nsn))
+}
+
+priv fn short_possible_in(d: [u8], entry: u64, nsn: [u8], r: i64) -> bool {
+    let meta = short_meta(d, r)
+    dials(d, entry, r) && meta != 0 && short_length_ok(d, meta, nsn)
+}
+
+priv fn short_possible(d: [u8], entry: u64, nsn: [u8]) -> bool {
+    if entry == 0 { return false }
+    for i in 0..at(d, entry, C_COUNT) {
+        let meta = short_meta(d, at(d, entry, C_REGIONS + i).to_i64())
+        if meta != 0 && short_length_ok(d, meta, nsn) { return true }
+    }
+    false
+}
+
+priv fn short_matches(d: [u8], entry: u64, nsn: [u8], r: i64, which: u64, mut m: Rx) -> bool {
+    let meta = short_meta(d, r)
+    dials(d, entry, r) && meta != 0 && matches(d, desc_of(d, meta, which), nsn, mut m)
+}
+priv fn short_valid_in(d: [u8], entry: u64, nsn: [u8], r: i64, mut m: Rx) -> bool {
+    short_matches(d, entry, nsn, r, D_GENERAL, mut m) && short_matches(d, entry, nsn, r, D_SHORT, mut m)
+}
+
+/// The region of a short number, or -1.
+priv fn short_region(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> i64 {
+    if entry == 0 { return NO_REGION }
+    let n = at(d, entry, C_COUNT)
+    if n == 1 { return main_region(d, entry) }
+    for i in 0..n {
+        let r = at(d, entry, C_REGIONS + i).to_i64()
+        if short_matches(d, entry, nsn, r, D_SHORT, mut m) { return r }
+    }
+    NO_REGION
+}
+
+priv fn short_valid(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> bool {
+    let r = short_region(d, entry, nsn, mut m)
+    r >= 0 && (at(d, entry, C_COUNT) > 1 || short_valid_in(d, entry, nsn, r, mut m))
+}
+
+/// Whether `s` as someone dials it reaches the emergency services of the region.
+priv fn is_emergency(d: [u8], s: [u8], r: Region, more: bool, mut m: Rx) -> bool {
+    let part = possible_number(s)
+    if plus_length(part) > 0 { return false }
+    let meta = short_meta(d, r.upper)
+    if meta == 0 { return false }
+    let desc = desc_of(d, meta, D_EMERGENCY)
+    if desc == 0 { return false }
+    let digits = std.bytes.Bytes.new()
+    push_digits(part, false, mut digits)
+    if more && (name_flags(d, r.exact) & NAME_EXACT_EMERGENCY) == 0 { return prefix(d, at(d, desc, N_PROG), digits, mut m) }
+    fits(d, desc, digits, mut m)
+}
+
+priv fn cost_in(d: [u8], entry: u64, nsn: [u8], r: i64, mut m: Rx) -> u32 {
+    if !short_possible_in(d, entry, nsn, r) { return COST_UNKNOWN }
+    if short_matches(d, entry, nsn, r, D_PREMIUM, mut m) { return COST_PREMIUM }
+    if short_matches(d, entry, nsn, r, D_STANDARD, mut m) { return COST_STANDARD }
+    if short_matches(d, entry, nsn, r, D_TOLL_FREE, mut m) || is_emergency(d, nsn, Region { exact: r, upper: r }, false, mut m) { return COST_FREE }
+    COST_UNKNOWN
+}
+
+priv fn cost(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> u32 {
+    if entry == 0 { return COST_UNKNOWN }
+    let n = at(d, entry, C_COUNT)
+    if n == 0 { return COST_UNKNOWN }
+    if n == 1 { return cost_in(d, entry, nsn, main_region(d, entry), mut m) }
+    let all = COST_FREE
+    for i in 0..n {
+        let one = cost_in(d, entry, nsn, at(d, entry, C_REGIONS + i).to_i64(), mut m)
+        if one == COST_PREMIUM || one == COST_UNKNOWN { return one }
+        if one == COST_STANDARD { all = one }
+    }
+    all
+}

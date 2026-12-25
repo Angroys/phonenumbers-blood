@@ -1,0 +1,403 @@
+/// Writing numbers.
+namespace pnb
+
+/// The first format of a list that takes the number, or 0. `u` holds the formats.
+priv fn choose_format(u: [u8], list: u64, nsn: [u8], mut m: Rx) -> u64 {
+    for i in 0..at(u, list, 0) {
+        let f = at(u, list, 1 + i)
+        let n = at(u, f, F_LEADING)
+        if n > 0 && !prefix(u, at(u, f, F_SIZE + n * 2 - 1), nsn, mut m) { continue }
+        if full(u, at(u, f, F_PROG), nsn, mut m) { return f }
+    }
+    0
+}
+
+/// A format with its first group rewritten by a rule: the rule is a template where `\1` stands for that group.
+priv fn with_rule(format: [u8], rule: [u8], mut m: Rx) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let p: u64 = 0
+    while p + 1 < format.len() {
+        if format[p] == '\\' {
+            let ch = char_at(format, p + 1)
+            if is_decimal(ch.c) {
+                o.push_bytes(format[0..p])
+                m.slots[2] = p.to_u32()
+                m.slots[3] = (p + 1 + ch.n).to_u32()
+                m.end = p + 1 + ch.n
+                expand(rule, 1, format, p, mut m, mut o)
+                o.push_bytes(format[p + 1 + ch.n..format.len()])
+                return o
+            }
+        }
+        p += 1
+    }
+    // The rule is read even when it has no place to go.
+    let nowhere = std.bytes.Bytes.new()
+    m.slots[2] = NO_POS
+    expand(rule, 1, format, 0, mut m, mut nowhere)
+    o.push_bytes(format)
+    o
+}
+
+/// The rule for a carrier code, with the code in place of `$CC`.
+priv fn replaced(s: [u8], what: [u8], by: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while true {
+        let hit = find(s, what, from)
+        if hit < 0 { break }
+        o.push_bytes(s[from..hit.to_u64()])
+        o.push_bytes(by)
+        from = hit.to_u64() + what.len()
+    }
+    o.push_bytes(s[from..s.len()])
+    o
+}
+
+/// Applies a pattern and a template to a number.
+priv fn apply(u: [u8], prog: u64, format: [u8], rule: [u8], nsn: [u8], kind: i64, mut m: Rx, mut o: std.bytes.Bytes) {
+    let changed = std.bytes.Bytes.new()
+    let t = format
+    if kind == NATIONAL && rule.len() > 0 {
+        changed = with_rule(format, rule, mut m)
+        t = changed.view_of()
+    }
+    if kind != RFC3966 {
+        substitute(u, prog, t, nsn, 0, mut m, mut o)
+        return
+    }
+    let text_ = std.bytes.Bytes.new()
+    substitute(u, prog, t, nsn, 0, mut m, mut text_)
+    // Every run of punctuation becomes a dash; at the start it goes.
+    let s = text_.view_of()
+    let p: u64 = 0
+    let inside = true
+    while p < s.len() {
+        let ch = char_at(s, p)
+        if is_punct(ch.c) {
+            if !inside { o.push_byte('-') }
+            inside = true
+        } else {
+            o.push_bytes(s[p..p + ch.n])
+            inside = false
+        }
+        p += ch.n
+    }
+}
+
+priv fn format_nsn(d: [u8], meta: u64, nsn: [u8], kind: i64, carrier: [u8], mut m: Rx, mut o: std.bytes.Bytes) {
+    let list = at(d, meta, M_INTL_FORMATS)
+    if kind == NATIONAL || at(d, list, 0) == 0 { list = at(d, meta, M_FORMATS) }
+    let f = choose_format(d, list, nsn, mut m)
+    if f == 0 {
+        o.push_bytes(nsn)
+        return
+    }
+    let format = text(d, at(d, f, F_FORMAT))
+    if kind == NATIONAL && carrier.len() > 0 {
+        let own = text(d, at(d, f, F_CARRIER_RULE))
+        if own.len() > 0 {
+            let rule = replaced(own, b"$CC", carrier)
+            apply(d, at(d, f, F_PROG), format, rule, nsn, kind, mut m, mut o)
+            return
+        }
+    }
+    apply(d, at(d, f, F_PROG), format, text(d, at(d, f, F_RULE)), nsn, kind, mut m, mut o)
+}
+
+priv fn push_code(d: [u8], entry: u64, kind: i64, mut o: std.bytes.Bytes) {
+    if kind == RFC3966 { o.push_str("tel:") }
+    if kind == E164 || kind == INTERNATIONAL || kind == RFC3966 {
+        o.push_byte('+')
+        o.push_u64(at(d, entry, C_CODE))
+    }
+    if kind == INTERNATIONAL { o.push_byte(' ') }
+    if kind == RFC3966 { o.push_byte('-') }
+}
+
+priv fn push_extension(d: [u8], meta: u64, extension: [u8], kind: i64, mut o: std.bytes.Bytes) {
+    if extension.len() == 0 { return }
+    let own = at(d, meta, M_EXTENSION)
+    if kind == RFC3966 { o.push_str(";ext=") } else if own != 0 { o.push_bytes(text(d, own)) } else { o.push_str(" ext. ") }
+    o.push_bytes(extension)
+}
+
+/// `format_number` for a number whose calling code is known.
+priv fn format_phone(d: [u8], ph: Phone, kind: i64, mut m: Rx, mut o: std.bytes.Bytes) {
+    if (ph.flags & IS_ZERO) != 0 && ph.raw.len() > 0 {
+        if ph.source == FROM_DEFAULT && kind == E164 { push_code(d, ph.entry, E164, mut o) }
+        o.push_bytes(ph.raw)
+        return
+    }
+    push_code(d, ph.entry, kind, mut o)
+    if kind == E164 {
+        o.push_bytes(ph.nsn)
+        return
+    }
+    let meta = at(d, ph.entry, C_META)
+    if meta == 0 {
+        m.bad = FAIL_STATE
+        return
+    }
+    format_nsn(d, meta, ph.nsn, kind, ph.nsn[0..0], mut m, mut o)
+    push_extension(d, meta, ph.extension, kind, mut o)
+}
+
+priv fn format_carrier(d: [u8], ph: Phone, carrier: [u8], mut m: Rx, mut o: std.bytes.Bytes) {
+    let meta = at(d, ph.entry, C_META)
+    if meta == 0 {
+        m.bad = FAIL_STATE
+        return
+    }
+    format_nsn(d, meta, ph.nsn, NATIONAL, carrier, mut m, mut o)
+    push_extension(d, meta, ph.extension, NATIONAL, mut o)
+}
+
+/// `format_by_pattern`; the formats are in `u`.
+priv fn format_custom(d: [u8], u: [u8], ph: Phone, kind: i64, mut m: Rx, mut o: std.bytes.Bytes) {
+    let meta = at(d, ph.entry, C_META)
+    if meta == 0 {
+        m.bad = FAIL_STATE
+        return
+    }
+    push_code(d, ph.entry, kind, mut o)
+    let f = choose_format(u, at(u, 0, 0), ph.nsn, mut m)
+    if f == 0 { o.push_bytes(ph.nsn) } else {
+        let rule = std.bytes.Bytes.new()
+        let national = text(d, at(d, meta, M_NATIONAL_PREFIX))
+        if national.len() > 0 {
+            let first = replaced(text(u, at(u, f, F_RULE)), b"$NP", national)
+            rule = replaced(first, b"$FG", b"\\1")
+        }
+        apply(u, at(u, f, F_PROG), text(u, at(u, f, F_FORMAT)), rule, ph.nsn, kind, mut m, mut o)
+    }
+    push_extension(d, meta, ph.extension, kind, mut o)
+}
+
+priv fn can_dial_from_abroad(d: [u8], entry: u64, nsn: [u8], mut m: Rx) -> bool {
+    let meta = region_meta(d, region_of(d, entry, nsn, mut m))
+    meta == 0 || !matches(d, desc_of(d, meta, D_NO_INTL), nsn, mut m)
+}
+
+priv fn format_mobile(d: [u8], with_ext: Phone, r: Region, pretty: bool, mut m: Rx, mut o: std.bytes.Bytes) {
+    let ph = with_ext
+    ph.extension = ph.nsn[0..0]
+    let kind = kind_of(d, ph.entry, ph.nsn, mut m)
+    let main = main_region(d, ph.entry)
+    let made = std.bytes.Bytes.new()
+    if r.exact == main {
+        let name = name_text(d, main.to_u64())
+        let common = kind == FIXED_LINE || kind == MOBILE || kind == FIXED_OR_MOBILE
+        if same(name, b"BR") && common {
+            if ph.carrier.len() > 0 { format_carrier(d, ph, ph.carrier, mut m, mut made) }
+        } else if at(d, ph.entry, C_CODE) == 1 {
+            let abroad = can_dial_from_abroad(d, ph.entry, ph.nsn, mut m) && check_length(d, count_chars(ph.nsn), at(d, ph.entry, C_META), 99, mut m) != TOO_SHORT
+            format_phone(d, ph, if abroad { INTERNATIONAL } else { NATIONAL }, mut m, mut made)
+        } else {
+            let abroad = (same(name, b"001") || ((same(name, b"MX") || same(name, b"CL") || same(name, b"UZ")) && common)) && can_dial_from_abroad(d, ph.entry, ph.nsn, mut m)
+            format_phone(d, ph, if abroad { INTERNATIONAL } else { NATIONAL }, mut m, mut made)
+        }
+    } else if kind != UNKNOWN && can_dial_from_abroad(d, ph.entry, ph.nsn, mut m) {
+        format_phone(d, ph, if pretty { INTERNATIONAL } else { E164 }, mut m, mut o)
+        return
+    }
+    if pretty { o.push_bytes(made) } else { push_diallable(made, mut o) }
+}
+
+priv fn format_abroad(d: [u8], ph: Phone, r: Region, mut m: Rx, mut o: std.bytes.Bytes) {
+    if !is_supported(d, r.exact) {
+        format_phone(d, ph, INTERNATIONAL, mut m, mut o)
+        return
+    }
+    let from = region_meta(d, r.upper)
+    let code = at(d, ph.entry, C_CODE)
+    if code == 1 {
+        if (name_flags(d, r.exact) & NAME_NANPA) != 0 {
+            o.push_str("1 ")
+            format_phone(d, ph, NATIONAL, mut m, mut o)
+            return
+        }
+    } else if from != 0 && code == at(d, from, M_CODE) {
+        format_phone(d, ph, NATIONAL, mut m, mut o)
+        return
+    }
+    let meta = at(d, ph.entry, C_META)
+    if from == 0 || meta == 0 {
+        m.bad = FAIL_STATE
+        return
+    }
+    let before = text(d, at(d, from, M_PREFERRED_INTL))
+    if at(d, from, M_PREFERRED_INTL) == 0 && (at(d, from, M_FLAGS).to_u32() & MF_SINGLE) != 0 { before = text(d, at(d, from, M_INTL_PREFIX)) }
+    push_dialled(d, ph.entry, before, mut o)
+    format_nsn(d, meta, ph.nsn, INTERNATIONAL, before[0..0], mut m, mut o)
+    push_extension(d, meta, ph.extension, INTERNATIONAL, mut o)
+}
+
+/// An international prefix and the calling code, or a plus sign for no prefix.
+priv fn push_dialled(d: [u8], entry: u64, before: [u8], mut o: std.bytes.Bytes) {
+    if before.len() == 0 {
+        push_code(d, entry, INTERNATIONAL, mut o)
+        return
+    }
+    o.push_bytes(before)
+    o.push_byte(' ')
+    o.push_u64(at(d, entry, C_CODE))
+    o.push_byte(' ')
+}
+
+/// The national prefix without its tildes, which mark a wait for a tone.
+priv fn dialled_prefix(d: [u8], meta: u64) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    if meta != 0 { for b in text(d, at(d, meta, M_NATIONAL_PREFIX)) { if b != '~' { o.push_byte(b) } } }
+    o
+}
+
+/// Whether the text a number came from starts with the national prefix, and is a number without it.
+priv fn raw_has_prefix(d: [u8], raw: [u8], national: [u8], r: Region, mut m: Rx) -> bool {
+    let digits = std.bytes.Bytes.new()
+    push_digits(raw, false, mut digits)
+    if !starts(digits, national) { return false }
+    let n = new_parsed()
+    let ok = try {
+        parse_text(d, digits.view_of()[national.len()..digits.len()], r, false, true, mut n, mut m)?
+        true
+    } catch { Refused { why: _ } => false }
+    ok && is_valid(d, n.entry, n.nsn, mut m)
+}
+
+priv fn format_as_default(d: [u8], ph: Phone, f: u64, mut m: Rx, mut o: std.bytes.Bytes) {
+    let main = main_region(d, ph.entry)
+    let national = dialled_prefix(d, region_meta(d, main))
+    let rule = text(d, at(d, f, F_RULE))
+    let first = find(rule, b"\\1", 0)
+    let digits = std.bytes.Bytes.new()
+    if first > 0 { push_digits(rule[0..first.to_u64()], false, mut digits) }
+    if national.len() == 0 || digits.len() == 0 || raw_has_prefix(d, ph.raw, national, Region { exact: main, upper: main }, mut m) {
+        format_phone(d, ph, NATIONAL, mut m, mut o)
+        return
+    }
+    apply(d, at(d, f, F_PROG), text(d, at(d, f, F_FORMAT)), rule[0..0], ph.nsn, NATIONAL, mut m, mut o)
+    push_extension(d, at(d, ph.entry, C_META), ph.extension, NATIONAL, mut o)
+}
+
+priv fn format_original(d: [u8], ph: Phone, r: Region, mut m: Rx, mut o: std.bytes.Bytes) {
+    let meta = at(d, ph.entry, C_META)
+    let f = if meta == 0 { 0 } else { choose_format(d, at(d, meta, M_FORMATS), ph.nsn, mut m) }
+    if f == 0 && (ph.flags & HAS_RAW) != 0 {
+        o.push_bytes(ph.raw)
+        return
+    }
+    if ph.source == 0 {
+        format_phone(d, ph, NATIONAL, mut m, mut o)
+        return
+    }
+    let made = std.bytes.Bytes.new()
+    if ph.source == FROM_PLUS || ph.source == FROM_BARE_CODE { format_phone(d, ph, INTERNATIONAL, mut m, mut made) } else if ph.source == FROM_IDD { format_abroad(d, ph, r, mut m, mut made) } else if f == 0 { format_phone(d, ph, NATIONAL, mut m, mut made) } else { format_as_default(d, ph, f, mut m, mut made) }
+    let s = made.view_of()
+    if ph.source == FROM_BARE_CODE && s.len() > 0 { s = s[char_at(s, 0).n..s.len()] }
+    if ph.raw.len() > 0 {
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        push_diallable(s, mut a)
+        push_diallable(ph.raw, mut b)
+        if !same(a, b) {
+            o.push_bytes(ph.raw)
+            return
+        }
+    }
+    o.push_bytes(s)
+}
+
+priv fn format_letters(d: [u8], ph: Phone, r: Region, mut m: Rx, mut o: std.bytes.Bytes) {
+    if ph.raw.len() == 0 {
+        format_abroad(d, ph, r, mut m, mut o)
+        return
+    }
+    let kept = std.bytes.Bytes.new()
+    push_grouping(ph.raw, mut kept)
+    let s = kept.view_of()
+    if ph.nsn.len() > 3 {
+        let hit = find(s, ph.nsn[0..3], 0)
+        if hit >= 0 { s = s[hit.to_u64()..s.len()] }
+    }
+    let from = region_meta(d, r.upper)
+    let code = at(d, ph.entry, C_CODE)
+    if code == 1 {
+        if (name_flags(d, r.exact) & NAME_NANPA) != 0 {
+            o.push_str("1 ")
+            o.push_bytes(s)
+            return
+        }
+    } else if from != 0 && is_supported(d, r.exact) && code == at(d, from, M_CODE) {
+        let f = choose_format(d, at(d, from, M_FORMATS), ph.nsn, mut m)
+        if f == 0 { o.push_bytes(s) } else { apply(d, at(d, 0, H_FIXED + P_ALL), b"\\1\\2", text(d, at(d, f, F_RULE)), s, NATIONAL, mut m, mut o) }
+        return
+    }
+    let meta = at(d, ph.entry, C_META)
+    if meta == 0 {
+        m.bad = FAIL_STATE
+        return
+    }
+    let before = s[0..0]
+    if from != 0 { before = text(d, at(d, from, if (at(d, from, M_FLAGS).to_u32() & MF_SINGLE) != 0 { M_INTL_PREFIX } else { M_PREFERRED_INTL })) }
+    push_dialled(d, ph.entry, before, mut o)
+    let e = find_extension(d, s, mut m)
+    o.push_bytes(s[0..e.cut])
+    push_extension(d, meta, ph.extension, INTERNATIONAL, mut o)
+}
+
+// ---- Area codes ------------------------------------------------------------------------------------------
+
+priv fn is_area_kind(kind: u32, code: u64) -> bool {
+    kind == FIXED_LINE || kind == FIXED_OR_MOBILE || (kind == MOBILE && (code == 52 || code == 54 || code == 55 || code == 62 || code == 86))
+}
+
+priv fn destination_length(d: [u8], with_ext: Phone, mut m: Rx) -> u64 {
+    let ph = with_ext
+    ph.extension = ph.nsn[0..0]
+    let made = std.bytes.Bytes.new()
+    format_phone(d, ph, INTERNATIONAL, mut m, mut made)
+    let s = made.view_of()
+    // The pieces between runs of what is not a digit; the text before the first run is piece 0.
+    let lengths: [u64; 4] = [0; 4]
+    let piece: u64 = 0
+    let in_gap = false
+    let p: u64 = 0
+    while p < s.len() {
+        let ch = char_at(s, p)
+        if is_decimal(ch.c) {
+            if piece < 4 { lengths[piece] += 1 }
+            in_gap = false
+        } else if !in_gap {
+            piece += 1
+            in_gap = true
+        }
+        p += ch.n
+    }
+    if piece < 3 { return 0 }
+    if at(d, ph.entry, C_CODE) == 54 && kind_of(d, ph.entry, ph.nsn, mut m) == MOBILE { return lengths[2] + lengths[3] }
+    lengths[2]
+}
+
+priv fn area_length(d: [u8], ph: Phone, mut m: Rx) -> u64 {
+    let meta = region_meta(d, region_of(d, ph.entry, ph.nsn, mut m))
+    if meta == 0 { return 0 }
+    let code = at(d, ph.entry, C_CODE)
+    if at(d, meta, M_NATIONAL_PREFIX) == 0 && (ph.flags & IS_ITALIAN) == 0 && code != 52 { return 0 }
+    let kind = kind_of(d, ph.entry, ph.nsn, mut m)
+    if (kind == MOBILE && code == 86) || !is_area_kind(kind, code) { return 0 }
+    destination_length(d, ph, mut m)
+}
+
+/// How many digits to drop from the end to get a valid number, or -1. `zeros` of the digits are leading ones.
+priv fn surplus(d: [u8], entry: u64, nsn: [u8], zeros: u64, mut m: Rx) -> i64 {
+    if is_valid(d, entry, nsn, mut m) { return 0 }
+    let n = nsn.len()
+    while n > zeros + 1 {
+        n -= 1
+        let s = nsn[0..n]
+        if possible(d, entry, s, 99, mut m) == TOO_SHORT { return -1 }
+        if is_valid(d, entry, s, mut m) { return (nsn.len() - n).to_i64() }
+    }
+    -1
+}

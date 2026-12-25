@@ -1,0 +1,69 @@
+/// Whether two numbers are the same one.
+namespace pnb
+
+const NOT_A_NUMBER: u32 = 0
+const NO_MATCH: u32 = 1
+const SHORT_MATCH: u32 = 2
+const NSN_MATCH: u32 = 3
+const EXACT_MATCH: u32 = 4
+
+/// The parts of a number that count. `zeros` is -1 for a number without leading zeros.
+@derive(Copy)
+struct Core {
+    code: i64
+    entry: u64
+    national: [u8]
+    extension: [u8]
+    zeros: i64
+}
+priv fn core_of(n: Parsed) -> Core from { n } {
+    Core { code: n.code, entry: n.entry, national: without_zeros(n.nsn.view_of()), extension: n.extension.view_of(), zeros: if n.zeros == 0 { -1 } else { n.zeros.to_i64() } }
+}
+
+priv fn compare(a: Core, b: Core) -> u32 {
+    if a.extension.len() > 0 && b.extension.len() > 0 && !same(a.extension, b.extension) { return NO_MATCH }
+    let equal = same(a.national, b.national) && same(a.extension, b.extension) && a.zeros == b.zeros
+    let tail = ends(a.national, b.national) || ends(b.national, a.national)
+    if a.code != 0 && b.code != 0 {
+        if equal && a.code == b.code { return EXACT_MATCH }
+        return if a.code == b.code && tail { SHORT_MATCH } else { NO_MATCH }
+    }
+    if equal { NSN_MATCH } else if tail { SHORT_MATCH } else { NO_MATCH }
+}
+
+/// Parses into `n`: 0, or why it was refused.
+priv fn try_parse(d: [u8], s: [u8], r: i64, check: bool, mut n: Parsed, mut m: Rx) -> u32 {
+    n = new_parsed()
+    try {
+        parse_text(d, s, Region { exact: r, upper: r }, false, check, mut n, mut m)?
+        0
+    } catch { Refused { why: w } => w }
+}
+priv fn about_code(why: u32) -> bool { why == BAD_REGION || why == UNKNOWN_CODE || why == NOTHING_AFTER_PLUS }
+
+priv fn compare_text(d: [u8], a: Core, s: [u8], mut m: Rx) -> u32 {
+    let n = new_parsed()
+    let why = try_parse(d, s, NO_REGION, true, mut n, mut m)
+    if why == 0 { return compare(a, core_of(n)) }
+    if !about_code(why) { return NOT_A_NUMBER }
+    if a.entry != 0 {
+        if try_parse(d, s, main_region(d, a.entry), true, mut n, mut m) != 0 { return NOT_A_NUMBER }
+        let r = compare(a, core_of(n))
+        return if r == EXACT_MATCH { NSN_MATCH } else { r }
+    }
+    if try_parse(d, s, NULL_REGION, false, mut n, mut m) != 0 { return NOT_A_NUMBER }
+    compare(a, core_of(n))
+}
+
+priv fn compare_texts(d: [u8], a: [u8], b: [u8], mut m: Rx) -> u32 {
+    let x = new_parsed()
+    let y = new_parsed()
+    let why = try_parse(d, a, NO_REGION, true, mut x, mut m)
+    if why == 0 { return compare_text(d, core_of(x), b, mut m) }
+    if !about_code(why) { return NOT_A_NUMBER }
+    why = try_parse(d, b, NO_REGION, true, mut y, mut m)
+    if why == 0 { return compare_text(d, core_of(y), a, mut m) }
+    if !about_code(why) { return NOT_A_NUMBER }
+    if try_parse(d, a, NULL_REGION, false, mut x, mut m) != 0 || try_parse(d, b, NULL_REGION, false, mut y, mut m) != 0 { return NOT_A_NUMBER }
+    compare(core_of(x), core_of(y))
+}

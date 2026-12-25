@@ -1,0 +1,1002 @@
+/// Regular expressions: a compiler into words that live in the data file, and a backtracking matcher that gives the
+/// answers of Python's `re`. A program is its number of groups, then the code, then its character sets.
+namespace pnb
+
+// One word per step: the step in the low 8 bits, its argument above. Targets are word indexes from the program's start.
+const MATCH: u32 = 0
+const CHAR: u32 = 1
+const SET: u32 = 2
+const ANY: u32 = 3
+/// Try the next step first, then the target word. A following digit that its mask leaves out goes straight to the target.
+const ALT: u32 = 4
+/// Try the target first.
+const LAZY_ALT: u32 = 5
+const JUMP: u32 = 6
+const SAVE: u32 = 7
+const LINE_START: u32 = 8
+const LINE_END: u32 = 9
+/// Repeat a one-character step: argument 1 when lazy, then min, max, the step.
+const REPEAT: u32 = 10
+/// Argument 1 when negative, then the word after the inner code.
+const LOOK: u32 = 11
+const BACKREF: u32 = 12
+/// Argument 1 for `\B`.
+const EDGE: u32 = 13
+const TEXT_END: u32 = 14
+const MARK: u32 = 15
+/// Leave a loop whose body matched nothing.
+const MOVED: u32 = 16
+/// A pattern that does not compile.
+const BROKEN: u32 = 17
+
+const MAX: u32 = 0xFFFFFFFF
+const NO_POS: u32 = 0xFFFFFFFF
+const MAX_GROUPS: u32 = 20
+/// Slots 0..42 hold the groups, 42..64 where the loops started.
+const SLOTS: u64 = 64
+const MAX_LOOPS: u32 = 22
+const MAX_CODE: u64 = 200000
+
+const FAIL_PATTERN: u32 = 1
+const FAIL_TEMPLATE: u32 = 2
+const FAIL_INDEX: u32 = 3
+const FAIL_STATE: u32 = 4
+const FAIL_STEPS: u32 = 5
+const STEP_LIMIT: u64 = 20000000
+
+const F_BRANCH: u32 = 0
+const F_SLOT: u32 = 1
+const F_GREEDY: u32 = 2
+const F_LAZY: u32 = 3
+
+@derive(Copy)
+struct Frame {
+    kind: u32
+    pc: u32
+    pos: u32
+    low: u32
+}
+
+/// The matcher's workspace, kept for all the patterns of one call.
+struct Rx {
+    stack: Vec<Frame>
+    slots: [u32; 64]
+    end: u64
+    /// Set by the first broken pattern, template or index: one of the FAIL constants.
+    bad: u32
+    /// Steps left before a pattern counts as hopeless, so that a hostile one cannot hang Python.
+    steps: u64
+}
+
+priv fn new_rx() -> Rx { Rx { stack: [], slots: [NO_POS; 64], end: 0, bad: 0, steps: 0 } }
+
+@inline
+priv fn word(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+
+/// A set is a bitmap of ASCII, its flags, the number of ranges, and the ranges.
+const S_NOT: u32 = 1
+const S_DIGIT: u32 = 2
+const S_WORD: u32 = 4
+const S_SPACE: u32 = 8
+const S_NO_DIGIT: u32 = 16
+const S_NO_WORD: u32 = 32
+const S_NO_SPACE: u32 = 64
+
+priv fn class_has(flags: u32, c: u32) -> bool {
+    ((flags & S_DIGIT) != 0 && is_decimal(c)) || ((flags & S_WORD) != 0 && is_word(c)) || ((flags & S_SPACE) != 0 && is_space(c))
+        || ((flags & S_NO_DIGIT) != 0 && !is_decimal(c)) || ((flags & S_NO_WORD) != 0 && !is_word(c))
+        || ((flags & S_NO_SPACE) != 0 && !is_space(c))
+}
+
+priv fn set_has(d: [u8], at: u64, c: u32) -> bool {
+    if c < 0x80 { return ((word(d, at + (c >> 5).to_u64() * 4) >> (c & 31)) & 1) == 1 }
+    let flags = word(d, at + 16)
+    let hit = class_has(flags, c)
+    let n = word(d, at + 20).to_u64()
+    let i: u64 = 0
+    while i < n && !hit {
+        hit = c >= word(d, at + 24 + i * 8) && c <= word(d, at + 28 + i * 8)
+        i += 1
+    }
+    hit != ((flags & S_NOT) != 0)
+}
+
+/// The length of the character at `p` if the one-character step takes it, or 0.
+@inline
+priv fn takes(d: [u8], base: u64, step: u32, s: [u8], p: u64) -> u64 {
+    if p >= s.len() { return 0 }
+    let ch = char_at(s, p)
+    let op = step & 255
+    let arg = step >> 8
+    let yes = if op == SET { set_has(d, base + arg.to_u64() * 4, ch.c) } else if op == CHAR { ch.c == arg } else { ch.c != '\n' }
+    if yes { ch.n } else { 0 }
+}
+
+/// Runs the code at `pc` from `from`. `whole` wants the match to end with the text, `advance` a match that is not empty.
+priv fn run(d: [u8], base: u64, first: u64, s: [u8], from: u64, whole: bool, advance: bool, mut m: Rx) -> bool {
+    let floor = m.stack.len()
+    let pc = first
+    let pos = from
+    while true {
+        let ok = true
+        if m.steps == 0 {
+            m.bad = FAIL_STEPS
+            m.stack.truncate(floor)
+            return false
+        }
+        m.steps -= 1
+        let w = word(d, pc)
+        let op = w & 255
+        let arg = w >> 8
+        if op == CHAR || op == SET || op == ANY {
+            let n = takes(d, base, w, s, pos)
+            if n == 0 { ok = false } else {
+                pos += n
+                pc += 4
+            }
+        } else if op == REPEAT {
+            let min = word(d, pc + 4)
+            let max = word(d, pc + 8)
+            let step = word(d, pc + 12)
+            let n: u32 = 0
+            let low = pos
+            while n < min && ok {
+                let k = takes(d, base, step, s, pos)
+                if k == 0 { ok = false }
+                pos += k
+                n += 1
+            }
+            low = pos
+            if ok && arg == 1 {
+                if n < max {
+                    m.stack.push(Frame { kind: F_LAZY, pc: pc.to_u32(), pos: pos.to_u32(), low: if max == MAX { MAX } else { max - n } })
+                }
+                pc += 16
+            } else if ok {
+                while n < max {
+                    let k = takes(d, base, step, s, pos)
+                    if k == 0 { break }
+                    pos += k
+                    n += 1
+                }
+                pc += 16
+                if pos > low { m.stack.push(Frame { kind: F_GREEDY, pc: pc.to_u32(), pos: pos.to_u32(), low: low.to_u32() }) }
+            }
+        } else if op == ALT {
+            let other = base + word(d, pc + 4).to_u64() * 4
+            let bit: u32 = 10
+            if pos < s.len() && s[pos] >= '0' && s[pos] <= '9' { bit = (s[pos] - '0').to_u32() }
+            if ((arg >> bit) & 1) == 0 { pc = other } else {
+                m.stack.push(Frame { kind: F_BRANCH, pc: other.to_u32(), pos: pos.to_u32(), low: 0 })
+                pc += 8
+            }
+        } else if op == LAZY_ALT {
+            m.stack.push(Frame { kind: F_BRANCH, pc: (pc + 8).to_u32(), pos: pos.to_u32(), low: 0 })
+            pc = base + word(d, pc + 4).to_u64() * 4
+        } else if op == JUMP {
+            pc = base + arg.to_u64() * 4
+        } else if op == SAVE || op == MARK {
+            m.stack.push(Frame { kind: F_SLOT, pc: arg, pos: m.slots[arg.to_u64()], low: 0 })
+            m.slots[arg.to_u64()] = pos.to_u32()
+            pc += 4
+        } else if op == MATCH {
+            if (whole && pos != s.len()) || (advance && pos == from) { ok = false } else {
+                m.stack.truncate(floor)
+                m.end = pos
+                return true
+            }
+        } else if op == LINE_START {
+            ok = pos == 0
+            pc += 4
+        } else if op == LINE_END {
+            ok = pos == s.len() || (pos + 1 == s.len() && s[pos] == '\n')
+            pc += 4
+        } else if op == TEXT_END {
+            ok = pos == s.len()
+            pc += 4
+        } else if op == MOVED {
+            if m.slots[arg.to_u64()] == pos.to_u32() { pc = base + word(d, pc + 4).to_u64() * 4 } else { pc += 8 }
+        } else if op == LOOK {
+            let before = m.slots
+            let hit = run(d, base, pc + 8, s, pos, false, false, mut m)
+            ok = hit != (arg == 1)
+            let after = m.slots
+            m.slots = before
+            if ok && arg == 0 {
+                for i in 0..SLOTS {
+                    if after[i] != before[i] {
+                        m.stack.push(Frame { kind: F_SLOT, pc: i.to_u32(), pos: before[i], low: 0 })
+                        m.slots[i] = after[i]
+                    }
+                }
+            }
+            pc = base + word(d, pc + 4).to_u64() * 4
+        } else if op == BACKREF {
+            let a = m.slots[(arg * 2).to_u64()]
+            let b = m.slots[(arg * 2 + 1).to_u64()]
+            if a == NO_POS || b == NO_POS || b < a || pos + (b - a).to_u64() > s.len() { ok = false } else {
+                let n = (b - a).to_u64()
+                ok = same(s[a.to_u64()..b.to_u64()], s[pos..pos + n])
+                pos += n
+                pc += 4
+            }
+        } else if op == EDGE {
+            let left = pos > 0 && is_word(char_at(s, step_back(s, pos)).c)
+            let right = pos < s.len() && is_word(char_at(s, pos).c)
+            ok = (left != right) != (arg == 1)
+            pc += 4
+        } else {
+            m.bad = FAIL_PATTERN
+            m.stack.truncate(floor)
+            return false
+        }
+        while !ok {
+            let top = m.stack.len()
+            if top == floor { return false }
+            let f = m.stack[top - 1]
+            if f.kind == F_BRANCH {
+                m.stack.truncate(top - 1)
+                pc = f.pc.to_u64()
+                pos = f.pos.to_u64()
+                ok = true
+            } else if f.kind == F_SLOT {
+                m.slots[f.pc.to_u64()] = f.pos
+                m.stack.truncate(top - 1)
+            } else if f.kind == F_GREEDY {
+                pos = step_back(s, f.pos.to_u64())
+                pc = f.pc.to_u64()
+                if pos.to_u32() <= f.low { m.stack.truncate(top - 1) } else { m.stack[top - 1].pos = pos.to_u32() }
+                ok = true
+            } else {
+                let k = takes(d, base, word(d, f.pc.to_u64() + 12), s, f.pos.to_u64())
+                if k == 0 { m.stack.truncate(top - 1) } else {
+                    pos = f.pos.to_u64() + k
+                    pc = f.pc.to_u64() + 16
+                    if f.low == 1 { m.stack.truncate(top - 1) } else {
+                        m.stack[top - 1].pos = pos.to_u32()
+                        if f.low != MAX { m.stack[top - 1].low = f.low - 1 }
+                    }
+                    ok = true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether the program at `prog` matches `s` from exactly `at`. Program 0 matches nothing.
+priv fn match_at(d: [u8], prog: u64, s: [u8], at: u64, whole: bool, mut m: Rx) -> bool {
+    if prog == 0 { return false }
+    m.stack.clear()
+    m.steps = STEP_LIMIT
+    if word(d, prog) > 0 { for i in 0..SLOTS { m.slots[i] = NO_POS } }
+    run(d, prog, prog + 4, s, at, whole, false, mut m)
+}
+priv fn full(d: [u8], prog: u64, s: [u8], mut m: Rx) -> bool { match_at(d, prog, s, 0, true, mut m) }
+priv fn prefix(d: [u8], prog: u64, s: [u8], mut m: Rx) -> bool { match_at(d, prog, s, 0, false, mut m) }
+
+/// Where the first match at or after `at` starts, or -1; it ends at `m.end`.
+priv fn search(d: [u8], prog: u64, s: [u8], at: u64, advance: bool, mut m: Rx) -> i64 {
+    if prog == 0 { return -1 }
+    m.stack.clear()
+    let p = at
+    while p <= s.len() {
+        m.steps = STEP_LIMIT
+        for i in 0..SLOTS { m.slots[i] = NO_POS }
+        if run(d, prog, prog + 4, s, p, false, advance && p == at, mut m) { return p.to_i64() }
+        if p >= s.len() || m.bad != 0 { return -1 }
+        p += char_at(s, p).n
+    }
+    -1
+}
+
+/// The span of a group after a match; empty at 0 if it took no part.
+@derive(Copy)
+struct Group {
+    on: bool
+    a: u64
+    b: u64
+}
+priv fn group(m: Rx, g: u64) -> Group {
+    if g * 2 + 1 >= 42 { return Group { on: false, a: 0, b: 0 } }
+    let a = m.slots[g * 2]
+    let b = m.slots[g * 2 + 1]
+    if a == NO_POS || b == NO_POS || b < a { return Group { on: false, a: 0, b: 0 } }
+    Group { on: true, a: a.to_u64(), b: b.to_u64() }
+}
+
+// ---- Templates -------------------------------------------------------------------------------------------
+
+/// Appends a replacement template, with groups from the match in `s` that spans `from..m.end`.
+priv fn expand(t: [u8], groups: u64, s: [u8], from: u64, mut m: Rx, mut o: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        i += 1
+        if c != '\\' {
+            o.push_byte(c)
+            continue
+        }
+        if i >= t.len() {
+            m.bad = FAIL_TEMPLATE
+            return
+        }
+        let e = t[i]
+        i += 1
+        let g: u64 = 0
+        let is_group = false
+        if e == 'g' {
+            if i >= t.len() || t[i] != '<' {
+                m.bad = FAIL_TEMPLATE
+                return
+            }
+            i += 1
+            let first = i
+            while i < t.len() && t[i] >= '0' && t[i] <= '9' && i - first < 4 {
+                g = g * 10 + (t[i] - '0').to_u64()
+                i += 1
+            }
+            if i == first || i >= t.len() || t[i] != '>' {
+                m.bad = FAIL_TEMPLATE
+                return
+            }
+            i += 1
+            is_group = true
+        } else if e >= '0' && e <= '9' {
+            let octal = e <= '7' && i + 1 < t.len() && t[i] >= '0' && t[i] <= '7' && t[i + 1] >= '0' && t[i + 1] <= '7'
+            if e == '0' || octal {
+                let v = (e - '0').to_u32()
+                let n: u64 = 1
+                while n < 3 && i < t.len() && t[i] >= '0' && t[i] <= '7' {
+                    v = v * 8 + (t[i] - '0').to_u32()
+                    i += 1
+                    n += 1
+                }
+                if v > 255 {
+                    m.bad = FAIL_TEMPLATE
+                    return
+                }
+                push_char(mut o, v)
+                continue
+            }
+            g = (e - '0').to_u64()
+            if i < t.len() && t[i] >= '0' && t[i] <= '9' {
+                g = g * 10 + (t[i] - '0').to_u64()
+                i += 1
+            }
+            is_group = true
+        }
+        if is_group {
+            if g > groups {
+                m.bad = FAIL_TEMPLATE
+                return
+            }
+            if g == 0 { o.push_bytes(s[from..m.end]) } else {
+                let span = group(m, g)
+                if span.on { o.push_bytes(s[span.a..span.b]) }
+            }
+            continue
+        }
+        let plain: u8 = match e { 'n' => 10, 't' => 9, 'r' => 13, 'a' => 7, 'b' => 8, 'f' => 12, 'v' => 11, '\\' => '\\', _ => 0 }
+        if plain != 0 { o.push_byte(plain) } else if is_alpha(e.to_u32()) {
+            m.bad = FAIL_TEMPLATE
+            return
+        } else {
+            o.push_byte('\\')
+            o.push_byte(e)
+        }
+    }
+}
+
+/// `re.sub`: replaces every match, or the first `limit` of them if that is above 0.
+priv fn substitute(d: [u8], prog: u64, t: [u8], s: [u8], limit: u64, mut m: Rx, mut o: std.bytes.Bytes) {
+    if prog == 0 {
+        m.bad = FAIL_PATTERN
+        return
+    }
+    let groups = word(d, prog).to_u64()
+    let copied: u64 = 0
+    let at: u64 = 0
+    let n: u64 = 0
+    let advance = false
+    while limit == 0 || n < limit {
+        let hit = search(d, prog, s, at, advance, mut m)
+        if hit < 0 || m.bad != 0 { break }
+        let a = hit.to_u64()
+        let b = m.end
+        o.push_bytes(s[copied..a])
+        expand(t, groups, s, a, mut m, mut o)
+        copied = b
+        at = b
+        advance = a == b
+        n += 1
+    }
+    o.push_bytes(s[copied..s.len()])
+}
+
+// ---- The compiler ----------------------------------------------------------------------------------------
+
+struct BadPattern {}
+
+const N_EMPTY: u32 = 0
+const N_CHAR: u32 = 1
+const N_SET: u32 = 2
+const N_ANY: u32 = 3
+const N_LIST: u32 = 4
+const N_ALT: u32 = 5
+const N_GROUP: u32 = 6
+const N_REPEAT: u32 = 7
+const N_LOOK: u32 = 8
+/// A step without a width: `a` is its word.
+const N_STEP: u32 = 9
+
+/// `a` and `b` depend on the kind; children are a list from `child` through `next`. 0 is none.
+@derive(Copy)
+struct Node {
+    kind: u32
+    a: u32
+    b: u32
+    child: u64
+    next: u64
+    lazy: bool
+}
+
+@derive(Copy)
+struct SetRow {
+    flags: u32
+    from: u64
+    count: u64
+}
+
+struct Compiler {
+    nodes: Vec<Node>
+    sets: Vec<SetRow>
+    ranges: Vec<u32>
+    code: Vec<u32>
+    at: u64
+    groups: u32
+    loops: u32
+    fold: bool
+}
+
+priv fn add(mut k: Compiler, n: Node) -> u64 {
+    k.nodes.push(n)
+    k.nodes.len() - 1
+}
+priv fn plain(kind: u32, a: u32) -> Node { Node { kind, a, b: 0, child: 0, next: 0, lazy: false } }
+
+/// The other characters that a letter of our own patterns matches when case does not count.
+priv fn folded(c: u32, mut into: Vec<u32>) {
+    let more: [u32; 3] = [c, c, c]
+    if is_alpha(c) {
+        more[0] = c | 32
+        more[1] = (c | 32) - 32
+        if (c | 32) == 'i' {
+            into.push(0x130)
+            into.push(0x131)
+        }
+        if (c | 32) == 'k' { more[2] = 0x212A }
+        if (c | 32) == 's' { more[2] = 0x17F }
+    } else if c == 0xF3 { more[0] = 0xD3 } else if c >= 0x430 && c <= 0x44F {
+        more[0] = c - 32
+        if c == 0x434 { more[1] = 0x1C81 }
+        if c == 0x43E { more[1] = 0x1C82 }
+    } else if c >= 0xFF41 && c <= 0xFF5A { more[0] = c - 32 }
+    for x in more { into.push(x) }
+}
+
+priv fn add_set(mut k: Compiler, flags: u32, points: Vec<u32>) -> u64 {
+    let from = k.ranges.len()
+    for p in points { k.ranges.push(p) }
+    k.sets.push(SetRow { flags, from, count: points.len() / 2 })
+    let at = (k.sets.len() - 1).to_u32()
+    add(mut k, plain(N_SET, at))
+}
+
+priv fn literal(mut k: Compiler, c: u32) -> u64 {
+    if !k.fold { return add(mut k, plain(N_CHAR, c)) }
+    let all: Vec<u32> = []
+    folded(c, mut all)
+    let same_all = true
+    for x in all { if x != c { same_all = false } }
+    if same_all { return add(mut k, plain(N_CHAR, c)) }
+    let points: Vec<u32> = []
+    for x in all {
+        points.push(x)
+        points.push(x)
+    }
+    add_set(mut k, 0, points)
+}
+
+priv fn hex(t: [u8], mut k: Compiler, n: u64) -> u32 fails { BadPattern } {
+    let v: u32 = 0
+    if k.at + n > t.len() { fail BadPattern {} }
+    for i in 0..n {
+        let c = t[k.at + i]
+        let x: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail BadPattern {} }
+        v = v * 16 + x.to_u32()
+    }
+    k.at += n
+    v
+}
+
+/// What stands after a backslash: a class (`flag`), or a character.
+@derive(Copy)
+struct Escape {
+    flag: u32
+    c: u32
+}
+priv fn read_escape(t: [u8], mut k: Compiler, in_set: bool) -> Escape fails { BadPattern } {
+    if k.at >= t.len() { fail BadPattern {} }
+    let ch = char_at(t, k.at)
+    k.at += ch.n
+    let flag: u32 = if ch.c == 'd' { S_DIGIT } else if ch.c == 'w' { S_WORD } else if ch.c == 's' { S_SPACE } else if ch.c == 'D' { S_NO_DIGIT } else if ch.c == 'W' { S_NO_WORD } else if ch.c == 'S' { S_NO_SPACE } else { 0 }
+    if flag != 0 { return Escape { flag, c: 0 } }
+    let c = ch.c
+    if c == 'n' { return Escape { flag: 0, c: 10 } }
+    if c == 't' { return Escape { flag: 0, c: 9 } }
+    if c == 'r' { return Escape { flag: 0, c: 13 } }
+    if c == 'f' { return Escape { flag: 0, c: 12 } }
+    if c == 'v' { return Escape { flag: 0, c: 11 } }
+    if c == 'a' { return Escape { flag: 0, c: 7 } }
+    if c == 'b' && in_set { return Escape { flag: 0, c: 8 } }
+    if c == 'x' { return Escape { flag: 0, c: hex(t, mut k, 2)? } }
+    if c == 'u' { return Escape { flag: 0, c: hex(t, mut k, 4)? } }
+    if c == 'U' {
+        let v = hex(t, mut k, 8)?
+        if v > 0x10FFFF { fail BadPattern {} }
+        return Escape { flag: 0, c: v }
+    }
+    if c == '0' {
+        let v: u32 = 0
+        let n: u64 = 0
+        while n < 2 && k.at < t.len() && t[k.at] >= '0' && t[k.at] <= '7' {
+            v = v * 8 + (t[k.at] - '0').to_u32()
+            k.at += 1
+            n += 1
+        }
+        return Escape { flag: 0, c: v }
+    }
+    if is_alpha(c) || (c >= '0' && c <= '9') { fail BadPattern {} }
+    Escape { flag: 0, c }
+}
+
+priv fn read_set(t: [u8], mut k: Compiler) -> u64 fails { BadPattern } {
+    let flags: u32 = 0
+    if k.at < t.len() && t[k.at] == '^' {
+        flags = S_NOT
+        k.at += 1
+    }
+    let points: Vec<u32> = []
+    let first = true
+    while true {
+        if k.at >= t.len() { fail BadPattern {} }
+        if t[k.at] == ']' && !first { break }
+        first = false
+        let ch = char_at(t, k.at)
+        k.at += ch.n
+        let lo = ch.c
+        if ch.c == '\\' {
+            let e = read_escape(t, mut k, true)?
+            if e.flag != 0 {
+                flags = flags | e.flag
+                if k.at + 1 < t.len() && t[k.at] == '-' && t[k.at + 1] != ']' { fail BadPattern {} }
+                continue
+            }
+            lo = e.c
+        }
+        let hi = lo
+        if k.at + 1 < t.len() && t[k.at] == '-' && t[k.at + 1] != ']' {
+            k.at += 1
+            let to = char_at(t, k.at)
+            k.at += to.n
+            hi = to.c
+            if to.c == '\\' {
+                let e = read_escape(t, mut k, true)?
+                if e.flag != 0 { fail BadPattern {} }
+                hi = e.c
+            }
+            if hi < lo { fail BadPattern {} }
+        }
+        if k.fold && lo == hi {
+            let all: Vec<u32> = []
+            folded(lo, mut all)
+            for x in all {
+                points.push(x)
+                points.push(x)
+            }
+        } else {
+            points.push(lo)
+            points.push(hi)
+        }
+    }
+    k.at += 1
+    add_set(mut k, flags, points)
+}
+
+/// `{m,n}` at `k.at`, just after the brace. False (and nothing read) when it is not one, as `re` has it.
+@derive(Copy)
+struct Bounds {
+    is: bool
+    min: u32
+    max: u32
+}
+priv fn read_bounds(t: [u8], mut k: Compiler) -> Bounds fails { BadPattern } {
+    let no = Bounds { is: false, min: 0, max: 0 }
+    let p = k.at
+    let v: [u32; 2] = [0, 0]
+    let seen: [bool; 2] = [false, false]
+    let i: u64 = 0
+    if p < t.len() && t[p] == '}' { return no }
+    while p < t.len() && t[p] != '}' {
+        let c = t[p]
+        if c == ',' && i == 0 { i = 1 } else if c >= '0' && c <= '9' {
+            v[i] = v[i] * 10 + (c - '0').to_u32()
+            seen[i] = true
+            if v[i] > 60000 { fail BadPattern {} }
+        } else { return no }
+        p += 1
+    }
+    if p >= t.len() { return no }
+    k.at = p + 1
+    let max = if i == 0 { v[0] } else if seen[1] { v[1] } else { MAX }
+    if max < v[0] { fail BadPattern {} }
+    Bounds { is: true, min: v[0], max }
+}
+
+priv fn read_atom(t: [u8], mut k: Compiler, depth: u64) -> u64 fails { BadPattern } {
+    let ch = char_at(t, k.at)
+    k.at += ch.n
+    let c = ch.c
+    if c == '[' { return read_set(t, mut k)? }
+    if c == '.' { return add(mut k, plain(N_ANY, 0)) }
+    if c == '^' { return add(mut k, plain(N_STEP, LINE_START)) }
+    if c == '$' { return add(mut k, plain(N_STEP, LINE_END)) }
+    if c == '*' || c == '+' || c == '?' { fail BadPattern {} }
+    if c == '(' {
+        let kind = N_GROUP
+        let a: u32 = 0
+        if k.at < t.len() && t[k.at] == '?' {
+            if k.at + 1 >= t.len() { fail BadPattern {} }
+            let x = t[k.at + 1]
+            k.at += 2
+            if x == ':' { kind = N_LIST } else if x == '=' { kind = N_LOOK } else if x == '!' {
+                kind = N_LOOK
+                a = 1
+            } else { fail BadPattern {} }
+        } else {
+            if k.groups >= MAX_GROUPS { fail BadPattern {} }
+            k.groups += 1
+            a = k.groups
+        }
+        let inner = read_alt(t, mut k, depth + 1)?
+        if k.at >= t.len() || t[k.at] != ')' { fail BadPattern {} }
+        k.at += 1
+        if kind == N_LIST { return inner }
+        let n = plain(kind, a)
+        n.child = inner
+        return add(mut k, n)
+    }
+    if c == '\\' {
+        if k.at < t.len() {
+            let e = t[k.at]
+            let step: u32 = if e == 'b' { EDGE } else if e == 'B' { EDGE | 256 } else if e == 'A' { LINE_START } else if e == 'Z' || e == 'z' { TEXT_END } else { MATCH }
+            if step != MATCH {
+                k.at += 1
+                return add(mut k, plain(N_STEP, step))
+            }
+            if e >= '1' && e <= '9' {
+                let g = (e - '0').to_u32()
+                k.at += 1
+                if k.at < t.len() && t[k.at] >= '0' && t[k.at] <= '9' {
+                    g = g * 10 + (t[k.at] - '0').to_u32()
+                    k.at += 1
+                }
+                if g > k.groups { fail BadPattern {} }
+                return add(mut k, plain(N_STEP, BACKREF | (g << 8)))
+            }
+        }
+        let e = read_escape(t, mut k, false)?
+        if e.flag != 0 {
+            let none: Vec<u32> = []
+            return add_set(mut k, e.flag, none)
+        }
+        return literal(mut k, e.c)
+    }
+    literal(mut k, c)
+}
+
+priv fn read_list(t: [u8], mut k: Compiler, depth: u64) -> u64 fails { BadPattern } {
+    let list = add(mut k, plain(N_LIST, 0))
+    let last: u64 = 0
+    while k.at < t.len() && t[k.at] != '|' && t[k.at] != ')' {
+        let atom = read_atom(t, mut k, depth)?
+        if k.at < t.len() {
+            let c = t[k.at]
+            let b = Bounds { is: false, min: 0, max: MAX }
+            if c == '*' || c == '+' || c == '?' {
+                k.at += 1
+                b = Bounds { is: true, min: if c == '+' { 1 } else { 0 }, max: if c == '?' { 1 } else { MAX } }
+            } else if c == '{' {
+                k.at += 1
+                b = read_bounds(t, mut k)?
+                if !b.is { k.at -= 1 }
+            }
+            if b.is {
+                let what = k.nodes[atom]
+                if what.kind == N_STEP && what.a != EDGE && (what.a & 255) != BACKREF { fail BadPattern {} }
+                let n = plain(N_REPEAT, b.min)
+                n.b = b.max
+                n.child = atom
+                if k.at < t.len() && t[k.at] == '?' {
+                    n.lazy = true
+                    k.at += 1
+                } else if k.at < t.len() && (t[k.at] == '+' || t[k.at] == '*') { fail BadPattern {} }
+                atom = add(mut k, n)
+            }
+        }
+        // A node has one place in one list; a shared one gets a list of its own.
+        if last == 0 { k.nodes[list].child = atom } else { k.nodes[last].next = atom }
+        last = atom
+    }
+    list
+}
+
+priv fn read_alt(t: [u8], mut k: Compiler, depth: u64) -> u64 fails { BadPattern } {
+    if depth > 40 { fail BadPattern {} }
+    let first = read_list(t, mut k, depth)?
+    if k.at >= t.len() || t[k.at] != '|' { return first }
+    let n = plain(N_ALT, 0)
+    n.child = first
+    let alt = add(mut k, n)
+    let last = first
+    while k.at < t.len() && t[k.at] == '|' {
+        k.at += 1
+        let more = read_list(t, mut k, depth)?
+        k.nodes[last].next = more
+        last = more
+    }
+    alt
+}
+
+/// Which digits a node can start with (bits 0..9), and in bit 10 whether it can start with, or match, anything else.
+@derive(Copy)
+struct Firsts {
+    mask: u32
+    empty: bool
+}
+const ANY_FIRST: u32 = 0x7FF
+
+priv fn set_firsts(k: Compiler, r: SetRow) -> u32 {
+    let mask: u32 = 0
+    for c in 0..128 { if row_has(k, r, c.to_u32()) { mask = mask | (if c >= 48 && c <= 57 { 1 << (c - 48).to_u32() } else { 1024 }) } }
+    if (r.flags & ~S_DIGIT) != 0 { mask = mask | 1024 }
+    if (r.flags & S_DIGIT) != 0 { mask = mask | 1024 }
+    for i in 0..r.count { if k.ranges[r.from + i * 2 + 1] >= 0x80 { mask = mask | 1024 } }
+    mask
+}
+
+priv fn firsts(k: Compiler, at: u64) -> Firsts {
+    let n = k.nodes[at]
+    if n.kind == N_CHAR { return Firsts { mask: if n.a >= '0' && n.a <= '9' { 1 << (n.a - '0') } else { 1024 }, empty: false } }
+    if n.kind == N_SET { return Firsts { mask: set_firsts(k, k.sets[n.a.to_u64()]), empty: false } }
+    if n.kind == N_ANY { return Firsts { mask: ANY_FIRST, empty: false } }
+    if n.kind == N_GROUP { return firsts(k, n.child) }
+    if n.kind == N_REPEAT {
+        let f = firsts(k, n.child)
+        return Firsts { mask: f.mask, empty: f.empty || n.a == 0 }
+    }
+    if n.kind == N_ALT {
+        let all = Firsts { mask: 0, empty: false }
+        let c = n.child
+        while c != 0 {
+            let f = firsts(k, c)
+            all = Firsts { mask: all.mask | f.mask, empty: all.empty || f.empty }
+            c = k.nodes[c].next
+        }
+        return all
+    }
+    if n.kind == N_LIST {
+        let mask: u32 = 0
+        let c = n.child
+        while c != 0 {
+            let f = firsts(k, c)
+            mask = mask | f.mask
+            if !f.empty { return Firsts { mask, empty: false } }
+            c = k.nodes[c].next
+        }
+        return Firsts { mask, empty: true }
+    }
+    if n.kind == N_STEP && (n.a & 255) == BACKREF { return Firsts { mask: ANY_FIRST, empty: true } }
+    Firsts { mask: 0, empty: true }
+}
+priv fn first_mask(k: Compiler, at: u64) -> u32 {
+    let f = firsts(k, at)
+    if f.empty { ANY_FIRST } else { f.mask }
+}
+
+priv fn row_has(k: Compiler, r: SetRow, c: u32) -> bool {
+    let hit = class_has(r.flags, c)
+    for i in 0..r.count { if c >= k.ranges[r.from + i * 2] && c <= k.ranges[r.from + i * 2 + 1] { hit = true } }
+    hit != ((r.flags & S_NOT) != 0)
+}
+
+/// The one step of a node that takes exactly one character, or MATCH.
+priv fn single(k: Compiler, at: u64) -> u32 {
+    let n = k.nodes[at]
+    if n.kind == N_CHAR { return CHAR | (n.a << 8) }
+    if n.kind == N_SET { return SET | (n.a << 8) }
+    if n.kind == N_ANY { return ANY }
+    if n.kind == N_LIST && n.child != 0 && k.nodes[n.child].next == 0 { return single(k, n.child) }
+    MATCH
+}
+
+priv fn put(mut k: Compiler, w: u32) fails { BadPattern } {
+    if k.code.len() > MAX_CODE { fail BadPattern {} }
+    k.code.push(w)
+}
+/// Leaves a word to fill in later, and says where.
+priv fn gap(mut k: Compiler, w: u32) -> u64 fails { BadPattern } {
+    put(mut k, w)?
+    k.code.len() - 1
+}
+priv fn here(k: Compiler) -> u32 { k.code.len().to_u32() }
+
+/// One optional turn of a loop. A turn that can match nothing leaves the loop when it did.
+priv fn body(mut k: Compiler, at: u64, empty: bool, slot: u32, mut outs: Vec<u64>) fails { BadPattern } {
+    if empty { put(mut k, MARK | (slot << 8))? }
+    emit(mut k, at)?
+    if empty {
+        put(mut k, MOVED | (slot << 8))?
+        outs.push(gap(mut k, 0)?)
+    }
+}
+
+priv fn emit(mut k: Compiler, at: u64) fails { BadPattern } {
+    let n = k.nodes[at]
+    let one = single(k, at)
+    if one != MATCH {
+        put(mut k, one)?
+        return
+    }
+    if n.kind == N_LIST {
+        let c = n.child
+        while c != 0 {
+            emit(mut k, c)?
+            c = k.nodes[c].next
+        }
+    } else if n.kind == N_ALT {
+        let jumps: Vec<u64> = []
+        let c = n.child
+        while c != 0 {
+            let next = k.nodes[c].next
+            if next == 0 { emit(mut k, c)? } else {
+                let mask = first_mask(k, c)
+                put(mut k, ALT | (mask << 8))?
+                let target = gap(mut k, 0)?
+                emit(mut k, c)?
+                jumps.push(gap(mut k, JUMP)?)
+                k.code[target] = here(k)
+            }
+            c = next
+        }
+        for j in jumps { k.code[j] = JUMP | (here(k) << 8) }
+    } else if n.kind == N_GROUP {
+        put(mut k, SAVE | ((n.a * 2) << 8))?
+        emit(mut k, n.child)?
+        put(mut k, SAVE | ((n.a * 2 + 1) << 8))?
+    } else if n.kind == N_STEP {
+        put(mut k, n.a)?
+    } else if n.kind == N_LOOK {
+        put(mut k, LOOK | (n.a << 8))?
+        let target = gap(mut k, 0)?
+        emit(mut k, n.child)?
+        put(mut k, MATCH)?
+        k.code[target] = here(k)
+    } else if n.kind == N_REPEAT {
+        let step = single(k, n.child)
+        if step != MATCH {
+            put(mut k, REPEAT | (if n.lazy { 256 } else { 0 }))?
+            put(mut k, n.a)?
+            put(mut k, n.b)?
+            put(mut k, step)?
+            return
+        }
+        for i in 0..n.a { emit(mut k, n.child)? }
+        let split = if n.lazy { LAZY_ALT } else { ALT | (first_mask(k, n.child) << 8) }
+        let empty = firsts(k, n.child).empty
+        let slot = 42 + k.loops
+        if empty {
+            if k.loops >= MAX_LOOPS { fail BadPattern {} }
+            k.loops += 1
+        }
+        let outs: Vec<u64> = []
+        if n.b == MAX {
+            let top = here(k)
+            put(mut k, split)?
+            outs.push(gap(mut k, 0)?)
+            body(mut k, n.child, empty, slot, mut outs)?
+            put(mut k, JUMP | (top << 8))?
+        } else {
+            for i in n.a..n.b {
+                put(mut k, split)?
+                outs.push(gap(mut k, 0)?)
+                body(mut k, n.child, empty, slot, mut outs)?
+            }
+        }
+        for o in outs { k.code[o] = here(k) }
+    }
+}
+
+/// Appends the program of `t` and returns where it starts; a pattern outside the supported syntax gives one that fails.
+priv fn compile(t: [u8], fold: bool, mut o: std.bytes.Bytes) -> u32 {
+    let at = o.len().to_u32()
+    let k = Compiler { nodes: [plain(N_EMPTY, 0)], sets: [], ranges: [], code: [], at: 0, groups: 0, loops: 0, fold }
+    let ok = try {
+        let root = read_alt(t, mut k, 0)?
+        if k.at < t.len() { fail BadPattern {} }
+        k.code.push(0)
+        emit(mut k, root)?
+        k.code.push(MATCH)
+        true
+    } catch { BadPattern {} => false }
+    if !ok {
+        o.push_u32_le(0)
+        o.push_u32_le(BROKEN)
+        return at
+    }
+    k.code[0] = k.groups
+    // The sets follow the code; steps name them by index until now.
+    let where_: Vec<u32> = []
+    let next = k.code.len()
+    for r in k.sets {
+        where_.push(next.to_u32())
+        next += 6 + r.count * 2
+    }
+    let i: u64 = 1
+    while i < k.code.len() {
+        let op = k.code[i] & 255
+        if op == REPEAT { i += 3 }
+        let w = k.code[i]
+        if (w & 255) == SET { k.code[i] = SET | (where_[(w >> 8).to_u64()] << 8) }
+        i += if op == ALT || op == LAZY_ALT || op == LOOK || op == MOVED { 2 } else { 1 }
+    }
+    for w in k.code { o.push_u32_le(w) }
+    for r in k.sets {
+        for part in 0..4 {
+            let bits: u32 = 0
+            for b in 0..32 { if row_has(k, r, (part * 32 + b).to_u32()) { bits = bits | (1 << b.to_u32()) } }
+            o.push_u32_le(bits)
+        }
+        o.push_u32_le(r.flags)
+        o.push_u32_le(r.count.to_u32())
+        for j in 0..r.count * 2 { o.push_u32_le(k.ranges[r.from + j]) }
+    }
+    at
+}
+
+/// Finds a match for the tests: writes the start and end of every group.
+@export("pnb_re")
+pub fn re_test(pattern: [u8], fold: i64, s: [u8], at: i64, mode: i64, mut out: [i64]) -> i64 {
+    let o = std.bytes.Bytes.new()
+    compile(pattern, fold == 1, mut o)
+    let d = o.view_of()
+    let m = new_rx()
+    let from = at.to_u64()
+    let hit: i64 = -1
+    let shifted = std.bytes.Bytes.new()
+    shifted.push_u32_le(0)
+    shifted.push_bytes(d)
+    if mode == 2 { hit = search(shifted, 4, s, from, false, mut m) } else if match_at(shifted, 4, s, from, mode == 1, mut m) { hit = at }
+    if m.bad == FAIL_STEPS { return 4 }
+    if m.bad != 0 { return 3 }
+    if hit < 0 { return 2 }
+    out[0] = hit
+    out[1] = m.end.to_i64()
+    for g in 1..out.len() / 2 {
+        let span = group(m, g)
+        out[g * 2] = if span.on { span.a.to_i64() } else { -1 }
+        out[g * 2 + 1] = if span.on { span.b.to_i64() } else { -1 }
+    }
+    1
+}
