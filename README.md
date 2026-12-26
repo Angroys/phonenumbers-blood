@@ -1,7 +1,6 @@
-# phonenumbers-blood
+# phonenumbers-blood: a Python phonenumbers alternative in Blood for parsing phone numbers
 
-An exact copy of the Python library [phonenumbers](https://github.com/daviddrysdale/python-phonenumbers) 9.0.46, with the
-work done in Blood. It has the same names, arguments, results and errors:
+phonenumbers-blood is an independent port of the Python library [phonenumbers](https://github.com/daviddrysdale/python-phonenumbers) 9.0.46 that runs its phone number parsing, validation, formatting and lookup logic in [Blood](https://github.com/anomalyco/blood). It is for Python developers on Apple silicon Macs who want faster phone number processing and lower memory use for geocoder, carrier and time zone data without changing their existing `import phonenumbers` code. It keeps the same names, arguments, results and errors as phonenumbers 9.0.46, though only a macOS Apple silicon build exists and pieces such as `.pyi` type stubs and per-region data modules are missing.
 
 ```python
 import phonenumbers_blood as phonenumbers
@@ -11,6 +10,8 @@ n = phonenumbers.parse("020 8366 1177", "GB")
 phonenumbers.format_number(n, phonenumbers.PhoneNumberFormat.INTERNATIONAL)   # '+44 20 8366 1177'
 geocoder.description_for_number(n, "en")                                      # 'London'
 ```
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -96,3 +97,17 @@ regions 22.4 to 22.8 for both; with places, carriers and time zones 24.7 against
 
 phonenumbers is by David Drysdale and follows Google's libphonenumber. Both are under the Apache License 2.0, and so is this
 package. See `LICENSE` and `NOTICE`.
+
+## Questions
+
+### Can phonenumbers-blood replace the Python phonenumbers library?
+
+On macOS with Apple silicon, it passes all 320 of the original phonenumbers 9.0.46 tests and works under existing import phonenumbers code, with BLOOD_OFF=phonenumbers available to fall back to the original. It cannot replace phonenumbers on other platforms because only a macOS Apple silicon library has been built, and it omits .pyi type stubs, per-region data modules such as phonenumbers.data.region_XX, and internal module imports like carrier.prnt. Custom NumberFormat patterns using features such as lookahead raise NotImplementedError, and patterns exceeding 20 million steps raise RuntimeError.
+
+### How fast is phonenumbers-blood compared to python-phonenumbers?
+
+In measurements by this project on Apple silicon, parsing 2000 numbers across all countries took 3.8 ms versus 23.0 ms in the original (24.2 ms with pattern cache on), and finding numbers in 300,000 characters took 17 ms versus 181 ms (167 ms with cache on). Peak memory with places, carriers and time zones loaded was 24.7 MB versus 131 MB in the original because the data stays in a mapped file. Individual AsYouTypeFormatter keystrokes can cost more because each call takes about 1.2 microseconds, and formatting 200 numbers with spaces and brackets took 3.1 ms versus 3.0 ms with cache on.
+
+### How do you install phonenumbers-blood to override Python phonenumbers on macOS?
+
+Download the wheel file phonenumbers_blood-9.0.46-py3-none-macosx_15_0_arm64.whl from the latest release on macOS 15 or later with Apple silicon and run pip install on it. No Blood compiler or extra setup is needed, and existing import phonenumbers statements automatically use this version. Set BLOOD_OFF=phonenumbers to run the original for one execution, or run pip uninstall phonenumbers-blood to restore it.
